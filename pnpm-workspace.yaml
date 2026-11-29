@@ -1,5 +1,11 @@
 packages:
   - .
 
+# pnpm 12 的构建脚本白名单（映射：包名 → 是否允许跑 install/postinstall）。
+# @opencode/cli 的 postinstall 负责把平台包里的真二进制拷到 bin/opencode.exe；
+# 不允许它跑，bin/opencode.exe 就只是一个无 shebang 的占位脚本，execve 直接 ENOEXEC。
 allowBuilds:
+  '@google/genai': false
+  '@opencode/cli': true
   esbuild: true
+  protobufjs: false

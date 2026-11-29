@@ -1,4 +1,7 @@
 import { EventEmitter } from 'node:events'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /**
@@ -23,7 +26,7 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawn: vi.fn(() => fakeProc) }
 })
 
-const { OpenCodeV2Adapter, parseQualifiedModel, resolveOpenCodeV2Cli } =
+const { OpenCodeV2Adapter, parseQualifiedModel, resolveOpenCodeV2Cli, platformPackageNames } =
   await import('../agent-sdk/opencode-v2-adapter.js')
 
 const BASE = 'http://127.0.0.1:9999'
@@ -83,6 +86,14 @@ async function waitForPromptLanding(calls: FetchCall[]): Promise<void> {
   await vi.waitFor(() => {
     expect(calls.some((c) => c.url.includes('/prompt'))).toBe(true)
   })
+}
+
+/** 在临时目录里放一个（假的）可执行文件，返回目录与文件路径。 */
+function makeCliDir(fileName: string): { dir: string; file: string } {
+  const dir = mkdtempSync(join(tmpdir(), 'yorz-opencode-cli-'))
+  const file = join(dir, fileName)
+  writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 })
+  return { dir, file }
 }
 
 describe('OpenCodeV2Adapter', () => {
@@ -450,6 +461,86 @@ describe('OpenCodeV2Adapter', () => {
     expect(resolved).toBe(process.execPath)
     // 显式指定时不做版本探测。
     expect(probe).not.toHaveBeenCalled()
+  })
+
+  it('skips an unusable packaged launcher and picks `opencode2` from PATH', async () => {
+    const { dir, file } = makeCliDir('opencode2')
+    try {
+      // 可选依赖的 launcher 在 postinstall 被跳过时只剩占位脚本，探测结果是 broken。
+      const probe = vi.fn(async (candidate: string) =>
+        candidate === file ? ('v2' as const) : ('broken' as const),
+      )
+      await expect(resolveOpenCodeV2Cli({ PATH: dir }, 'linux', probe)).resolves.toBe(file)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('also accepts a plain `opencode` on PATH when it probes as v2', async () => {
+    const { dir, file } = makeCliDir('opencode')
+    try {
+      const probe = vi.fn(async (candidate: string) =>
+        candidate === file ? ('v2' as const) : ('broken' as const),
+      )
+      await expect(resolveOpenCodeV2Cli({ PATH: dir }, 'linux', probe)).resolves.toBe(file)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('returns undefined instead of a spawn-ENOEXEC candidate when all are unusable', async () => {
+    const { dir } = makeCliDir('opencode2')
+    try {
+      const probe = vi.fn(async () => 'broken' as const)
+      await expect(resolveOpenCodeV2Cli({ PATH: dir }, 'linux', probe)).resolves.toBeUndefined()
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('lists the platform packages that carry the real binary', () => {
+    const deps = {
+      '@opencode/cli-linux-x64': '2.4.2',
+      '@opencode/cli-linux-x64-baseline': '2.4.2',
+      '@opencode/cli-linux-x64-musl': '2.4.2',
+      '@opencode/cli-darwin-x64': '2.4.2',
+      '@opencode/cli-windows-arm64': '2.4.2',
+      '@opencode/cli-windows-x64': '2.4.2',
+    }
+    // 本平台优先，变体（baseline / musl）跟着，探测再挑能跑的那个。
+    expect(platformPackageNames(deps, 'linux', 'x64')).toEqual([
+      '@opencode/cli-linux-x64',
+      '@opencode/cli-linux-x64-baseline',
+      '@opencode/cli-linux-x64-musl',
+    ])
+    expect(platformPackageNames(deps, 'darwin', 'x64')).toEqual(['@opencode/cli-darwin-x64'])
+    // Windows on ARM64：x64 变体可以模拟运行。
+    expect(platformPackageNames(deps, 'win32', 'arm64')).toEqual([
+      '@opencode/cli-windows-x64',
+      '@opencode/cli-windows-arm64',
+    ])
+    // 没有对应平台的包时不返回任何候选。
+    expect(platformPackageNames(deps, 'linux', 'arm64')).toEqual([])
+  })
+
+  it('polls /api/model until a cold server finishes loading providers', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', async () => {
+      calls += 1
+      const data = calls === 1 ? [] : [{ id: 'm1', providerID: 'p', name: 'M1' }]
+      return new Response(JSON.stringify({ data }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', {
+      cli: '/fake/opencode',
+      modelCatalogWarmupMs: 2_000,
+      modelCatalogRetryMs: 5,
+    })
+    const catalog = await adapter.listModels()
+    expect(calls).toBe(2)
+    expect(catalog.models.map((m) => m.id)).toEqual(['p/m1'])
+    await adapter.dispose()
   })
 
   it('lists sessions with v2 field names', async () => {

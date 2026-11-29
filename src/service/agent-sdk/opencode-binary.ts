@@ -16,16 +16,43 @@ import { execFileWithoutWindow } from '../process.js'
  * 这里把「这个二进制到底是哪一代」判定出来，让两个适配器各自挑对的那个。
  */
 
-/** 探测结果：无法判定时按 unknown 处理，调用方应保持原有行为。 */
-export type OpencodeGeneration = 'v1' | 'v2' | 'unknown'
+/**
+ * 探测结果：
+ * - `v1` / `v2`：版本串能认出来；
+ * - `broken`：文件存在，但**根本跑不起来**（无执行权限、无 shebang 的脚本、
+ *   shebang 指向不存在的解释器……），这种候选必须丢弃，不能当成「版本未知」继续用；
+ * - `unknown`：跑起来了但输出认不出来（或超时），调用方应保持原有行为。
+ */
+export type OpencodeGeneration = 'v1' | 'v2' | 'broken' | 'unknown'
 
 const PROBE_TIMEOUT_MS = 5000
+
+/** exec 阶段就失败的错误码：说明这个文件不是可执行程序，而不是版本不同。 */
+const EXEC_FAILURE_CODES = new Set([
+  'ENOEXEC',
+  'EACCES',
+  'EPERM',
+  'ENOENT',
+  'EISDIR',
+  'ENOTDIR',
+  'ELOOP',
+])
+
+function isExecFailure(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false
+  const code = (err as { code?: unknown }).code
+  return typeof code === 'string' && EXEC_FAILURE_CODES.has(code)
+}
 
 /**
  * 跑一次 `--version` 判断 CLI 代际。
  *
  * v1 输出纯版本号（`1.19.3`），v2 输出带前缀（`opencode v2.3.0`）。
- * 探测失败（文件不存在、不是可执行文件、超时）一律返回 `unknown`。
+ *
+ * 典型 `broken` 场景：`@opencode/cli` 的 postinstall 被包管理器跳过（pnpm 默认
+ * 不执行依赖的构建脚本），`bin/opencode.exe` 只剩一个 229 字节、没有 shebang 的
+ * 占位脚本，`execve` 直接返回 ENOEXEC。若把它当 `unknown` 继续 spawn，上层只会
+ * 收到一句 `spawn ENOEXEC`，看不出根因。
  */
 export async function probeOpencodeGeneration(
   file: string,
@@ -39,8 +66,8 @@ export async function probeOpencodeGeneration(
     if (/\bv2\.\d/.test(text)) return 'v2'
     if (/^\d+\.\d+/.test(text)) return 'v1'
     return 'unknown'
-  } catch {
-    return 'unknown'
+  } catch (err) {
+    return isExecFailure(err) ? 'broken' : 'unknown'
   }
 }
 

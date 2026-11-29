@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -160,15 +160,91 @@ function findPackagedCli(): string | undefined {
 }
 
 /**
- * 依次尝试：显式环境变量 → 可选依赖 → 桌面版内置 → PATH 上的 `opencode2`。
+ * 平台包（`@opencode/cli-linux-x64` 等）里放的就是**真二进制**，而且它们
+ * **没有任何安装脚本**。
+ *
+ * `@opencode/cli` 的 postinstall 只是把平台包里的二进制拷到 `bin/opencode.exe`
+ * 这个便利做法——而 pnpm 10+ 与 npm 12+ **默认都不跑依赖的安装脚本**
+ * （pnpm 要在消费者的 `pnpm-workspace.yaml` 里写 `allowBuilds`，npm 要
+ * `npm install-scripts approve`），launcher 于是退化成一个 229 字节、没有
+ * shebang 的占位脚本，`execve` 直接 ENOEXEC。
+ *
+ * 所以这里把平台包也当作候选：谁装 @yorz/cli 都不需要手动 build。
+ */
+function findPackagedPlatformBinaries(): string[] {
+  const out: string[] = []
+  let pkgPath: string
+  try {
+    pkgPath = createRequire(import.meta.url).resolve('@opencode/cli/package.json')
+  } catch {
+    return out
+  }
+  let optionalDependencies: Record<string, unknown>
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf8')) as {
+      optionalDependencies?: Record<string, unknown>
+    }
+    optionalDependencies = pkg.optionalDependencies ?? {}
+  } catch {
+    return out
+  }
+  // 从 launcher 的**真实路径**出发解析平台包：pnpm 的虚拟 store 里平台包是
+  // launcher 的兄弟节点（`.pnpm/@opencode+cli@x/node_modules/@opencode/cli-*`），
+  // 只有走真实路径才能被 Node 的向上查找命中。
+  const requireFrom = createRequire(realpathSync(pkgPath))
+  for (const name of platformPackageNames(optionalDependencies)) {
+    try {
+      const pkg = requireFrom.resolve(`${name}/package.json`)
+      const bin = join(
+        dirname(pkg),
+        'bin',
+        process.platform === 'win32' ? 'opencode.exe' : 'opencode',
+      )
+      if (existsSync(bin)) out.push(bin)
+    } catch {
+      // 该平台变体没装（os/cpu 不匹配）——跳过。
+    }
+  }
+  return out
+}
+
+/**
+ * 平台包名（按「能用性」排序，交给 `--version` 探测最终筛选）。
+ *
+ * `@opencode/cli` 的 postinstall 会按 musl / baseline（没有 AVX2 的老 CPU）
+ * 挑一个变体；这里把候选全列出来：在没有 AVX2 的机器上，新二进制会在启动时
+ * SIGILL，探测不出来就被跳过，baseline 变体自然接管。
+ */
+export function platformPackageNames(
+  optionalDependencies: Record<string, unknown>,
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): string[] {
+  const tag = platform === 'win32' ? 'windows' : platform
+  if (tag !== 'darwin' && tag !== 'linux' && tag !== 'windows') return []
+  const base = `@opencode/cli-${tag}-${arch}`
+  const names = [base, `${base}-baseline`, `${base}-musl`, `${base}-baseline-musl`]
+  // Windows on ARM64：x64 变体可以通过模拟运行。
+  if (platform === 'win32' && arch === 'arm64') names.unshift(base.replace(/-arm64$/, '-x64'))
+  return names.filter((name) => name in optionalDependencies)
+}
+
+/**
+ * 依次尝试：显式环境变量 → 可选依赖（launcher / 平台包）→ 桌面版内置 →
+ * PATH 上的 `opencode2` / `opencode`。
  *
  * `opencode2` 是 npm 包为 v2 准备的 bin 别名，与 v1 的 `opencode` 区分开，
- * 避免误起一个只提供 v1 接口的旧服务端。
+ * 避免误起一个只提供 v1 接口的旧服务端；但很多发行版/用户直接把 v2 装成
+ * `opencode`（系统包管理器、`@opencode/cli` 的全局 bin），所以 PATH 上同名的
+ * `opencode` 也要作为候选，靠 `--version` 探测来分辨代际。
  *
- * 自动发现的候选都会用 `--version` 验一次身：可选依赖的二进制是由 postinstall
- * 脚本从平台包拷过去的，脚本被跳过时会留下一份只会打印「postinstall script was
- * not run」的占位文件；这时应该退回桌面版那份。显式指定（环境变量）的不探测，
- * 用户既然点了名就照用。
+ * 自动发现的候选都会用 `--version` 验一次身：
+ * - 探测为 `v2` → 直接用；
+ * - 探测为 `broken`（存在但 exec 失败，典型是 postinstall 被跳过留下的占位脚本）
+ *   → 丢弃，绝不再 spawn 一次去换一句 `spawn ENOEXEC`；
+ * - 其余（`v1` / `unknown`）留作兜底，让调用方拿到真实报错。
+ *
+ * 显式指定（环境变量）的不探测，用户既然点了名就照用。
  */
 export async function resolveOpenCodeV2Cli(
   env: NodeJS.ProcessEnv = process.env,
@@ -178,23 +254,35 @@ export async function resolveOpenCodeV2Cli(
   const explicit = env.OPENCODE_V2_CLI?.trim()
   if (explicit && existsSync(explicit)) return explicit
   const candidates: string[] = []
-  const packaged = findPackagedCli()
-  if (packaged) candidates.push(packaged)
-  const desktop = findDesktopCli()
-  if (desktop) candidates.push(desktop)
-  // PATH 兜底：`opencode2` 由 `@opencode/cli` 提供。
-  const bin = platform === 'win32' ? 'opencode2.exe' : 'opencode2'
-  for (const dir of (env.PATH ?? '').split(platform === 'win32' ? ';' : ':')) {
-    if (!dir) continue
-    const file = join(dir, bin)
-    if (existsSync(file)) candidates.push(file)
+  const add = (file: string | undefined) => {
+    if (file && !candidates.includes(file)) candidates.push(file)
+  }
+  add(findPackagedCli())
+  // 平台包里的真二进制（launcher 的 postinstall 没跑时的唯一可靠来源）。
+  for (const bin of findPackagedPlatformBinaries()) add(bin)
+  add(findDesktopCli())
+  // PATH 兜底：先找 v2 专属别名，再退回同名 `opencode`（两代共用这个名字）。
+  const names = platform === 'win32' ? ['opencode2.exe', 'opencode.exe'] : ['opencode2', 'opencode']
+  const dirs = (env.PATH ?? '').split(platform === 'win32' ? ';' : ':')
+  for (const name of names) {
+    for (const dir of dirs) {
+      if (!dir) continue
+      const file = join(dir, name)
+      if (existsSync(file)) add(file)
+    }
   }
   if (candidates.length === 0) return undefined
+  let fallback: string | undefined
   for (const candidate of candidates) {
-    if ((await probe(candidate)) === 'v2') return candidate
+    const generation = await probe(candidate)
+    if (generation === 'v2') return candidate
+    // 跑不起来的候选（占位脚本、无执行权限）直接跳过，别让它污染兜底。
+    if (generation === 'broken') continue
+    fallback ??= candidate
   }
-  // 一个都验不过：仍然返回第一个，让调用方的报错信息包含真实原因。
-  return candidates[0]
+  // 一个都验不过：仍然返回第一个能跑起来的候选，让调用方的报错信息包含真实原因；
+  // 全部不可执行时返回 undefined，由上层给出「未找到 v2 CLI」的可操作提示。
+  return fallback
 }
 
 // ---------------------------------------------------------------------------
@@ -739,7 +827,24 @@ export interface OpenCodeV2AdapterOptions {
    * 生产环境一般用 `OPENCODE_V2_CLI` 环境变量；这个选项主要给测试用。
    */
   cli?: string
+  /**
+   * 冷启动后等待 `/api/model` 变非空的最长时间（毫秒）。服务端刚起来时 provider
+   * 目录还在后台加载，第一次查询固定返回空数组；等一会儿再查才有数据。
+   */
+  modelCatalogWarmupMs?: number
+  /** 上面那次等待的轮询间隔（毫秒）。 */
+  modelCatalogRetryMs?: number
 }
+
+/**
+ * 实测 opencode 2.4.x：服务端启动后第一次 `GET /api/model` 返回 `data: []`，
+ * 约 2~4 秒后同一实例再查才返回完整列表（provider 目录异步加载）。全局模型
+ * 目录接口每次都新建 registry 并在结束时 dispose，服务端永远是冷的，所以必须
+ * 在这里补一次轮询，否则目录永远是空。
+ */
+const MODEL_CATALOG_WARMUP_MS = 8_000
+/** 冷启动轮询 `/api/model` 的间隔（毫秒）。 */
+const MODEL_CATALOG_RETRY_MS = 250
 
 export class OpenCodeV2Adapter implements AgentSdkAdapter {
   readonly kind = 'opencode-v2' as const
@@ -752,6 +857,8 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
 
   private booting: Promise<{ server: OpenCodeV2Server; http: V2Http }> | null = null
   private bus: V2EventBus | null = null
+  /** 服务端是否已经预热过模型目录（预热后 `GET /api/model` 才会立即返回数据）。 */
+  private catalogWarm = false
 
   constructor(
     private readonly cwd: string,
@@ -762,12 +869,8 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   private async ensure(): Promise<{ server: OpenCodeV2Server; http: V2Http }> {
     if (!this.booting) {
       const cli = this.options.cli ?? (await resolveOpenCodeV2Cli())
-      if (!cli) {
-        throw new Error(
-          '未找到 opencode v2 可执行文件。请安装可选依赖 `@opencode/cli`，' +
-            '或安装 OpenCode 桌面版，或设置环境变量 OPENCODE_V2_CLI 指向 v2 的 opencode 可执行文件。',
-        )
-      }
+      if (!cli) throw new Error(this.cliNotFoundMessage())
+      this.catalogWarm = false
       this.booting = OpenCodeV2Server.start(cli).then((server) => ({
         server,
         http: new V2Http(server.url, server.password, this.cwd),
@@ -777,6 +880,26 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
       })
     }
     return this.booting
+  }
+
+  /**
+   * 「找不到 CLI」的报错。`@opencode/cli` 存在但 launcher 不可执行是最高频的
+   * 情况（pnpm 10+ 默认跳过依赖的 postinstall，只留下一个无 shebang 的占位脚本），
+   * 这时要直接把补救办法写清楚，而不是只报一句「未找到」。
+   */
+  private cliNotFoundMessage(): string {
+    const parts = [
+      '未找到可用的 opencode v2 可执行文件。请安装可选依赖 `@opencode/cli`，' +
+        '或安装 OpenCode 桌面版，或设置环境变量 OPENCODE_V2_CLI 指向 v2 的 opencode 可执行文件。',
+    ]
+    if (findPackagedCli()) {
+      parts.push(
+        '（已检测到 `@opencode/cli`，但它的 `bin/opencode.exe` 无法执行——通常是包管理器' +
+          '跳过了该包的 postinstall 脚本；可执行 `pnpm approve-builds` 后重装，' +
+          '或让 OPENCODE_V2_CLI 指向系统里的 opencode v2。）',
+      )
+    }
+    return parts.join('')
   }
 
   /** 全局事件流；整条流由所有 session 共享。 */
@@ -891,9 +1014,9 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
 
   async listModels(): Promise<AgentModelCatalog> {
     const { http } = await this.ensure()
-    const res = await http.json<{ data?: V2ModelInfo[] }>('/api/model')
+    const data = await this.fetchModelList(http)
     const models: AgentModelOption[] = []
-    for (const model of res.data ?? []) {
+    for (const model of data) {
       if (model.enabled === false) continue
       if (model.status && model.status !== 'active') continue
       const id = `${model.providerID}/${model.id}`
@@ -907,6 +1030,30 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
       })
     }
     return { models, defaultReasoningEfforts: [] }
+  }
+
+  /**
+   * 读 `/api/model`，冷启动时轮询到目录变非空为止。
+   *
+   * 已经预热过的服务端不会等待：此时空数组就是真的没有可用模型（用户没配
+   * provider），立刻返回，避免每次刷新都白等一轮。
+   */
+  private async fetchModelList(http: V2Http): Promise<V2ModelInfo[]> {
+    const warmupMs = this.catalogWarm
+      ? 0
+      : (this.options.modelCatalogWarmupMs ?? MODEL_CATALOG_WARMUP_MS)
+    const retryMs = this.options.modelCatalogRetryMs ?? MODEL_CATALOG_RETRY_MS
+    const deadline = Date.now() + warmupMs
+    for (;;) {
+      const res = await http.json<{ data?: V2ModelInfo[] }>('/api/model')
+      const data = res.data ?? []
+      if (data.length > 0) {
+        this.catalogWarm = true
+        return data
+      }
+      if (Date.now() >= deadline) return data
+      await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs, deadline - Date.now())))
+    }
   }
 
   /** 提交一轮 prompt。2.x 的 body 是平铺的 `{ text }`，不是 `{ prompt: { text } }`。 */
@@ -942,6 +1089,7 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   async dispose(): Promise<void> {
     this.bus?.dispose()
     this.bus = null
+    this.catalogWarm = false
     if (!this.booting) return
     try {
       const { server } = await this.booting
