@@ -259,6 +259,39 @@ function pathsNeedingStage(changes: GitChange[], paths: string[]): string[] {
   return out
 }
 
+/**
+ * Message for an empty index. It states the reason in English on purpose:
+ * the wording is part of the machine-readable contract the GUI and the tests
+ * match on, while git's own localized wording varies with the host locale.
+ */
+const NOTHING_TO_COMMIT_MESSAGE =
+  'nothing to commit: selected paths have no staged changes — the file list is out of date, refresh and retry'
+
+/**
+ * Ask git whether the index holds anything that differs from HEAD.
+ *
+ * `git commit` reports the empty-index case with a localized, human-readable
+ * message ("nothing to commit" in an English locale, "无文件要提交" in a Chinese
+ * one), so its wording cannot be matched on: the very same failure reads
+ * differently depending on the machine's locale, and a regex over it silently
+ * stops recognising it. `git diff --cached --quiet` answers the same question
+ * with an exit code — 0 = the index matches HEAD, so a commit would have
+ * nothing to write; 1 = it differs.
+ *
+ * Any other exit code means the question could not be answered; the caller
+ * must not read that as "nothing to commit".
+ */
+async function indexMatchesHead(cwd: string): Promise<boolean> {
+  const res = await runGitRaw(cwd, [
+    'diff',
+    '--cached',
+    '--quiet',
+    '--no-ext-diff',
+    '--no-textconv',
+  ])
+  return res.code === 0
+}
+
 export async function commit(cwd: string, opts: CommitOptions): Promise<{ commit: string }> {
   const message = opts.message?.trim() ?? ''
   if (!message) throw new GitError('invalid_message', 'commit message must not be empty')
@@ -277,20 +310,29 @@ export async function commit(cwd: string, opts: CommitOptions): Promise<{ commit
   // after the commit the real index and the worktree disagree and the same file
   // shows up as both staged and unstaged with opposite diffs.
   if (toStage.length) await runGit(cwd, ['add', '--', ...toStage])
-  // `git commit` exits 1 when the staged set turns out to be empty. That is not
-  // an infrastructure failure but an ordinary stale-selection race: the panel's
-  // file list is a 1s poll snapshot, so a path can be committed or reverted by
-  // an agent (or by a previous click) between the snapshot and this call. Give
-  // it its own code and an actionable message instead of "git commit failed".
+
+  // An empty index is not an infrastructure failure but an ordinary
+  // stale-selection race: the panel's file list is a 1s poll snapshot, so a
+  // path can be committed or reverted by an agent (or by a previous click)
+  // between the snapshot and this call. Detect it through the exit code
+  // instead of git's localized wording, and give it its own code and an
+  // actionable message instead of "git commit failed".
+  if (await indexMatchesHead(cwd)) {
+    throw new GitError('nothing_to_commit', NOTHING_TO_COMMIT_MESSAGE)
+  }
+
   const committed = await runGitRaw(cwd, ['commit', '-m', message])
   if (committed.code !== 0) {
     const detail = `${committed.stdout}\n${committed.stderr}`.trim()
+    // A pre-commit hook can still empty the index (e.g. by resetting it),
+    // which git reports as "nothing to commit"; re-ask the exit-code question
+    // before blaming the commit itself.
+    if (await indexMatchesHead(cwd)) {
+      throw new GitError('nothing_to_commit', NOTHING_TO_COMMIT_MESSAGE, detail)
+    }
+    // Secondary signal for git states the exit code cannot express.
     if (/nothing (added )?to commit|no changes added to commit/i.test(detail)) {
-      throw new GitError(
-        'nothing_to_commit',
-        'selected paths have no staged changes — the file list is out of date, refresh and retry',
-        detail,
-      )
+      throw new GitError('nothing_to_commit', NOTHING_TO_COMMIT_MESSAGE, detail)
     }
     throw new GitError('git_failed', 'git commit failed', detail)
   }

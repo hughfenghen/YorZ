@@ -219,6 +219,23 @@ describe('git.commit', () => {
     await expect(commit(cwd, { message: '   ', paths: ['x.txt'] })).rejects.toBeInstanceOf(GitError)
     await rm(cwd, { recursive: true, force: true })
   })
+
+  // An empty index must be recognised through git's exit code, not through its
+  // message: the wording is localized ("nothing to commit" in an English
+  // locale, "无文件要提交" in a Chinese one), so a regex over it only works on
+  // an English-locale machine.
+  it('reports an empty index as nothing_to_commit on any locale', async () => {
+    const cwd = await initRepo()
+    await writeFile(join(cwd, 'a.txt'), 'a\n', 'utf8')
+    await commit(cwd, { message: 'add a', paths: ['a.txt'] })
+
+    const err = await commit(cwd, { message: 'add a again', paths: ['a.txt'] }).catch((e) => e)
+    expect(err).toBeInstanceOf(GitError)
+    expect((err as GitError).code).toBe('nothing_to_commit')
+    expect((err as GitError).message).toMatch(/nothing to commit/i)
+
+    await rm(cwd, { recursive: true, force: true })
+  })
 })
 
 describe('assertSafeRelativePath', () => {
