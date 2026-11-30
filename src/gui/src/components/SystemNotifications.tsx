@@ -173,12 +173,18 @@ export function SystemNotifications(): JSX.Element {
 }
 
 function notificationTitle(item: SystemNotification): string {
-  if (item.kind === 'version-update') return t('systemNotifications.versionTitle')
+  if (item.kind === 'version-update') {
+    return item.metadata?.error
+      ? t('systemNotifications.updateFailedTitle')
+      : t('systemNotifications.versionTitle')
+  }
   return item.title
 }
 
 function notificationMessage(item: SystemNotification): string {
   if (item.kind !== 'version-update') return item.message
+  const error = item.metadata?.error
+  if (error) return t('systemNotifications.updateFailedMessage', { error })
   return t('systemNotifications.versionMessage', {
     current: item.metadata?.currentVersion ?? '',
     latest: item.metadata?.latestVersion ?? '',

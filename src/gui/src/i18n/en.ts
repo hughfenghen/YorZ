@@ -43,6 +43,8 @@ export const en = {
     delete: 'Delete notification',
     versionTitle: 'New Version Available',
     versionMessage: 'YorZ {{latest}} is available. Current version: {{current}}.',
+    updateFailedTitle: 'Update Failed',
+    updateFailedMessage: 'Update failed: {{error}}',
     update: 'Update',
     updating: 'Updating…',
     restart: 'Restart Service',

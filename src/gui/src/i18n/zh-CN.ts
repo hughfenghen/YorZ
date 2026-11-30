@@ -43,6 +43,8 @@ export const zhCN = {
     delete: '删除提示',
     versionTitle: '发现新版本',
     versionMessage: 'YorZ {{latest}} 已发布，当前版本 {{current}}。',
+    updateFailedTitle: '更新失败',
+    updateFailedMessage: '更新失败：{{error}}',
     update: '更新',
     updating: '更新中…',
     restart: '重启服务',
