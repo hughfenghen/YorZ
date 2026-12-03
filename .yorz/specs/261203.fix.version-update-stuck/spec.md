@@ -1,8 +1,8 @@
 ---
-stage: done
-last_action: '任务全部完成，标记 done'
-updated_at: '2026-12-03 20:57:40'
-summary: '定位并修复 YorZ 版本更新永久卡在「更新中」：本机 pnpm 正在以 2KB/s 下载 130MB 的 @opencode/cli 原生二进制，0.14.4 更新链路无超时无输出无取消，通知状态永远停在 updating。'
+stage: plan
+last_action: '变更重开流程：新增「避免每次更新重下平台二进制」需求，进入 plan'
+updated_at: '2026-12-03 21:35:00'
+summary: '定位并修复 YorZ 版本更新永久卡在「更新中」，并治理「每次更新都重下约 1.35GB 平台二进制」：本机 pnpm store 对 pnpm 12 不可复用（连小包都每次重下），叠加依赖树里的 opencode/codex/claude 原生运行时；已加超时/取消/后台受理/并发守卫/进度可见，并给出 store 与依赖瘦身方案。'
 ---
 
 # 版本更新永久卡在「更新中」：日志定位与超时 / 可见性 / 并发治理
@@ -155,6 +155,80 @@ $ curl -s -H "x-yorz-pair-token: $TOKEN" http://localhost:7423/api/system-notifi
    —— `0.14.6` 发布于 `2026-12-03T11:20:39Z`（本地 19:20），距点击更新仅 1 小时，落在 pnpm 的 `minimumReleaseAge`（默认 1440 分钟 = 24 小时）保护窗口内，**不显式放行会被 pnpm 拦下**。
 3. 注意：本机到 registry.npmjs.org 只有约 2 KB/s ~ 50 KB/s，拉取 130 MB 的 `@opencode/cli-linux-x64@2.4.4` 在 GUI 内不现实；手动命令至少能实时看到进度。
 
+### 3.5 追加调查：为什么「每次更新都要下大二进制」
+
+第一轮只解释了「为什么卡住」。用户追问「如何避免每次都下载这么大的二进制包 / 符合兼容条件是否可以跳过」，于是把 pnpm 侧查到底，得到三个**互相独立**的结论。
+
+#### 3.5.1 依赖树里塞了约 1.35 GB 的平台原生二进制
+
+`@yorz/cli` 的直接依赖 `@opencode/cli`、`@openai/codex-sdk`、`@anthropic-ai/claude-agent-sdk` 各自带一组平台专属的 optionalDependencies，里面是**真二进制**：
+
+| 平台包                                     | store 里的实测体积 |
+| ------------------------------------------ | ------------------ |
+| `@opencode/cli-linux-x64`                  | 263 MB             |
+| `@opencode/cli-linux-x64-baseline`         | 263 MB             |
+| `@openai/codex`（codex-sdk 的平台包）      | 438 MB             |
+| `@anthropic-ai/claude-agent-sdk-linux-x64` | 384 MB             |
+
+合计约 **1.35 GB**（未压缩）。任何一次版本区间漂移，都会让这批二进制整包重下。
+
+#### 3.5.2 兼容判据是「协议」，不是「包版本」——所以确实可以跳过
+
+YorZ 的 opencode v2 适配器判定「这个 opencode 能不能用」的依据是 **v2 服务端协议**（`/api/*`）加上一次 `--version` 代际探测，而不是 npm 包版本：
+
+- `resolveOpenCodeV2Cli()` 已有**五级候选链**：`OPENCODE_V2_CLI` 环境变量 → 打包的 launcher（`bin/opencode.exe`）→ **平台包里的真二进制** → 桌面版内置 CLI → PATH 上的 `opencode2` / `opencode`；
+- 每个自动发现的候选都用 `probeOpencodeGeneration()` 验一次身：判为 `v2` 直接用，判为 `broken`（存在但 exec 失败）直接丢弃，其余留作兜底。
+
+结论：**只要用户已经有可用的 opencode v2，打包进依赖树的那 263 MB（×2 个变体）就是纯冗余**，跳过它在功能上是成立的。
+
+#### 3.5.3 但真正让它「每次都重下」的是本机的 pnpm store 不可复用
+
+这一条比依赖树更底层，而且是**本机特有**的：
+
+| 实验                                                            | 结果                                                                            |
+| --------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| 同一 store 连续两次 `pnpm add -g hono@4.13.23`                  | 两次都是 `downloaded 1` —— 连几十 KB 的小包都每次重下                           |
+| 在线装 store 里**已有**的 `@opencode/cli@2.4.2`（索引条目齐全） | 仍然重下 130 MB 平台包                                                          |
+| 用**同一个 pnpm 12.21.0** 新建的 store 装两次                   | 第二次 `reused 1, downloaded 0`，**22 ms 完成**（hono 与 chalk 两个包交叉验证） |
+
+即：**pnpm 12.21.0 读不了这台机器上那个 3 GB 的旧 store**（旧 store 有 2154 条索引、79377 个 blob，文件都在，但 pnpm 找不到「包 → 文件」的映射），于是每个 tarball 都得从 registry 重新拉。**一次 YorZ 更新实际要重下的是整棵依赖树，不只是那 130 MB。**
+
+还有一个连带的坑：**pnpm 12 的 store 路径随当前工作目录变化**——
+
+```text
+cwd = /home/fenghen            → /home/fenghen/.local/share/pnpm/store/v11   （真 store）
+cwd = /home/fenghen/my-space/…  → /home/fenghen/.local/share/pnpm/store/v11   （真 store）
+cwd = /tmp/opencode            → /tmp/.pnpm-store/v11                          （空的新 store）
+cwd = /tmp                     → /tmp/node_modules/.pnpm-store/v11            （空的新 store）
+```
+
+YorZ 服务启动后 `pnpm add -g` 继承服务的 cwd，**服务从哪儿启动就可能用上哪个 store**——在 `$HOME` 之外启动就会用一个空 store，于是「全量重下」变成必然。
+
+### 3.6 追加调查小结
+
+```mermaid
+flowchart TB
+    User[用户点更新] --> Update[pnpm add -g @yorz/cli@版本]
+    Update --> Store{store 可复用?}
+    Store -->|否 本机现状| Redl[整棵依赖树重新下载]
+    Store -->|是| Relink[只下 @yorz/cli 自身 2.66MB 其余硬链接复用]
+    Redl --> Big[约 1.35GB 平台二进制]
+    Big --> Slow[本机 2KB/s → 数小时到数十小时]
+    Relink --> Fast[秒级完成]
+    classDef bad fill:#ffdddd,stroke:#e03131,color:#c92a2a
+    classDef good fill:#d3f9d8,stroke:#2f9e44,color:#2b8a3e
+    class Redl bad
+    class Slow bad
+    class Fast good
+```
+
+| 层次                     | 归属                 | 收益                           | 代价                       |
+| ------------------------ | -------------------- | ------------------------------ | -------------------------- |
+| ① store 不可复用         | 本机环境             | 根治「每次全量重下」           | 需一次性重下换新 store     |
+| ② store 路径随 cwd 变    | YorZ 代码            | 消除「换个目录启动就全量重下」 | 极小改动                   |
+| ③ 依赖树带 1.35GB 运行时 | YorZ 代码 + 产品决策 | 首次安装与更新体积大降         | 新用户需自备运行时         |
+| ④ 版本区间漂移           | YorZ 代码            | 配合 ① 后不再触发重下          | 牺牲 opencode 上游自动更新 |
+
 ## 4. 技术实现方案
 
 ### 4.1 总览
@@ -255,9 +329,40 @@ flowchart TB
 | 不用 `fetchMinSpeedKiBps` 中断下载 | pnpm 该项只发告警不中断（文档明确），中断职责必须由 YorZ 自己的看门狗承担            | 依赖 pnpm 自断（实测不会发生）                                           |
 | `POST /update` 改为后台受理        | 消除「HTTP 请求长期挂起」这一现象本身，也让 GUI 有机会展示进度                       | 保持同步（长请求必然长期占用连接，且无法展示进度）                       |
 
+### 4.10 让自更新命令用确定的 store（YorZ 侧可立即修）
+
+- 自更新的 `pnpm add -g` 显式带 `--config.store-dir=<用户全局 store>`，并把 spawn 的 `cwd` 固定到 `$HOME`。
+- 理由：pnpm 12 的 store 路径随 cwd 变化，服务在 `$HOME` 之外启动就会用一个空 store，「全量重下」变成必然——这是纯环境漂移，不该由用户的启动目录决定。
+- 同时把解析出来的 store 路径写进通知元数据，让「这次更新用的是哪个 store」在界面上一眼可见。
+
+### 4.11 store 复用修复（本机环境动作，零代码）
+
+- 换到一个新的 store 目录（`pnpm config set store-dir <新路径> --global`），让 pnpm 12 建立它自己读得懂的索引；实测新建 store 立刻复用正常。
+- 代价：旧 store 里的 79377 个 blob 全部作废，需要一次性重下整棵树（约 1.35 GB 平台二进制 + 其余）——本机 2 KB/s 的网络下不现实，建议同时换更快的链路或 npm 镜像。
+- 旧 store 清理：`pnpm store prune`（在旧路径下执行），可回收约 3 GB。
+
+### 4.12 依赖树瘦身（依赖 §5.1 的决策）
+
+- 把 opencode（以及可能的话 codex / claude）运行时从「默认安装」改成「按需安装」：适配器优先用用户已有的运行时（PATH / 桌面版 / `OPENCODE_V2_CLI`），没有时再引导安装。
+- 兼容判据已经是协议级探测（§3.5.2），所以「跳过」在功能上成立；需要补的是**缺运行时时的可操作引导**（GUI 提示 + 一键安装入口），否则新用户会撞到「opencode 适配器不可用」而不知为何。
+- 与 §4.11 叠加后，一次 YorZ 更新的稳态成本 ≈ `@yorz/cli` 自身的 2.66 MB。
+
+### 4.13 版本区间（依赖 §5.2 的决策）
+
+- 收紧 `@opencode/cli` 的区间后，opencode 上游发新版不再触发平台二进制重下；代价是拿不到上游的自动修复。
+
 ## 5. 待确认项
 
-_暂无_
+### 5.1 [choice] opencode v2 运行时是否改为「按需安装」？
+
+1. 只把 `@opencode/cli` 改为按需安装：opencode v2 用户可从 PATH / 桌面版 / `OPENCODE_V2_CLI` 直接用，不再装那 526 MB 平台二进制；codex 与 claude 的原生运行时保持默认安装 (推荐)
+2. opencode / codex / claude 三个运行时全部改为按需安装：一次更新省下约 1.35 GB，但新用户三个适配器都要自己先备运行时
+3. 保持现状：依赖树继续默认安装全部平台运行时，只修 store 与工作目录
+
+### 5.2 [choice] `@opencode/cli` 的版本区间是否收紧？
+
+1. 收紧为 `~2.4.2`：同一小版本内自动跟随补丁修复，不再跨小版本漂移 (推荐)
+2. 保持 `^2.3.0`：继续自动获得 opencode 上游的新版本与修复，代价是上游发新版时又会触发一次平台二进制重下
 
 ## 6. 任务清单
 
@@ -276,6 +381,10 @@ _暂无_
 - [x] 跑通 `pnpm vitest run src/service/__tests__/system-notifications.test.ts` 与 `pnpm typecheck`（验收：两条命令退出码均为 0）
 - [x] 用仓库版服务做端到端冒烟：把 `YORZ_UPDATE_IDLE_TIMEOUT_MS` 调到 1 秒触发一次真实更新，验证子进程被自动终止、通知回到 `update-available` 并带「无进展」原因（验收：服务日志出现 install output 与超时错误，接口返回的 action 为 `update-available`）
 - [ ] [manual] 在终端执行 `pnpm add -g @yorz/cli@0.14.6 --config.minimum-release-age=0` 完成本机实际升级（本机到 registry 约 2 KB/s，130 MB 原生二进制需数小时，下载完成需人工确认）
+- [ ] 在 `src/service/system-notifications.ts` 给自更新命令显式加 `--config.store-dir=<用户全局 store>`，并把 spawn 的 `cwd` 固定到 `$HOME`，消除 pnpm 12「store 路径随 cwd 变化」带来的全量重下（验收：单测断言生成的安装命令含 store-dir 且 cwd 为 home 目录）
+- [ ] 把本次更新实际使用的 store 路径写入通知 `metadata` 并在 GUI 上展示（验收：单测断言 metadata 含 store 路径键，GUI 纯函数断言其取值）
+- [ ] 按 §5.1 的决策调整 `@opencode/cli`（及可能的 codex / claude）在 `package.json` 中的依赖形态，并在缺少运行时时给出可操作的 GUI 引导（验收：单测断言缺运行时时的提示文案与引导入口）
+- [ ] 按 §5.2 的决策调整 `@opencode/cli` 的版本区间（验收：`package.json` 的区间与决策一致，且 lockfile 重新生成）
 
 ## 7. 执行记录
 
@@ -319,3 +428,14 @@ _暂无_
 - `SystemNotificationAction` 取值集合不变；`metadata` 新增 3 个可选字符串键（`metadata` 本就是 `Record<string, string>`）；`POST /update` 的响应体形状不变，语义由「同步返回安装结果」变为「返回已受理」——**这是唯一的对外语义变化，只影响 YorZ 自己的 GUI**。
 - 遗留（本机，未做）：`~/.local/share/pnpm/global/v11/1075d6-18edbdce4949d0a2-0` 是那次失败安装留下的空目录，下次 `pnpm add -g` 会自行处理。
 - **后续方向（未纳入本 spec）**：`package.json` 里 `@opencode/cli` 用的是 `^2.3.0` 区间，任何一次 YorZ 升级都可能把 275 MB 的原生二进制从 2.4.2 拉到 2.4.4（本机正是如此）。若要根治「更新要下 130 MB」，需要收紧该依赖的版本区间，或让安装走 `--prefer-offline` + 复用 store 中已有的二进制版本。
+
+### 7.6 追加调查：把「每次都下大二进制」查到底
+
+用户追问「如何避免每次都下载这么大的二进制包 / 符合兼容条件是否可以跳过」，于是把 pnpm 侧查到底，得到三个互相独立的结论（详见 §3.5）。
+
+- **依赖树里约 1.35 GB 是平台原生二进制**：`@opencode/cli-linux-x64` 263 MB + `-baseline` 263 MB + `@openai/codex` 438 MB + `@anthropic-ai/claude-agent-sdk-linux-x64` 384 MB（均为 store 内实测）。
+- **兼容判据是协议不是包版本**：`resolveOpenCodeV2Cli()` 的五级候选链（环境变量 → 打包 launcher → 平台包真二进制 → 桌面版 → PATH）+ `probeOpencodeGeneration()` 代际探测已经保证「用户有可用 opencode v2 时，打包二进制可跳过」在功能上成立。
+- **但真正的元凶是本机 pnpm store 对 pnpm 12.21.0 不可复用**：同一 store 连续两次装 `hono@4.13.23` 都是 `downloaded 1`；在线装 store 里已有的 `@opencode/cli@2.4.2` 仍重下 130 MB；而用**同一个 pnpm** 新建的 store，第二次装立刻 `reused 1, downloaded 0`（hono 与 chalk 交叉验证，22 ms 完成）。即：**一次 YorZ 更新实际重下的是整棵依赖树**，不止那 130 MB。
+- **附带发现**：pnpm 12 的 store 路径随 cwd 变化（`$HOME` 内 → 全局 store；`/tmp` 下 → 空的本地 store），而 YorZ 服务启动后 `pnpm add -g` 继承服务 cwd → 从 `$HOME` 之外启动服务就会用上空 store。已列入 §4.10。
+- **已排除的方案**：`--no-optional` 虽能跳过全部平台二进制，但会连带干掉 codex（438 MB）与 claude（384 MB）的原生运行时，等于把三个适配器一起哑火；且它并不解决 store 不可复用的问题。
+- 本轮未改动任何源码（只做了只读调查与隔离环境实验），spec 按「变更重开流程」切回 `plan`，并就 §5.1 / §5.2 两个产品取舍征询。
