@@ -179,6 +179,9 @@ export async function start(opts: ServeOptions = {}): Promise<ServeHandle> {
     systemNotifications,
     async close() {
       systemNotifications.stopVersionChecks()
+      // 终止未完成的安装子进程：否则它会继续占着包管理器的 store 锁，
+      // 变成一个在本服务退出后仍在后台下载的孤儿进程。
+      systemNotifications.dispose()
       // Commands are tied to this service's lifetime: stop them before the
       // registry (and its manager references) go away.
       await stopAllCommandManagers()

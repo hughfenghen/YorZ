@@ -638,6 +638,10 @@ export const api = {
     request<SystemNotification>(`/api/system-notifications/${encodeURIComponent(id)}/update`, {
       method: 'POST',
     }),
+  cancelSystemNotification: (id: string) =>
+    request<SystemNotification>(`/api/system-notifications/${encodeURIComponent(id)}/cancel`, {
+      method: 'POST',
+    }),
   restartSystemNotification: (id: string) =>
     request<SystemNotification>(`/api/system-notifications/${encodeURIComponent(id)}/restart`, {
       method: 'POST',

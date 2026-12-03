@@ -47,6 +47,10 @@ export const en = {
     updateFailedMessage: 'Update failed: {{error}}',
     update: 'Update',
     updating: 'Updating…',
+    updatingElapsed: 'Updating… (elapsed {{elapsed}})',
+    installOutput: 'install output: {{output}}',
+    cancelUpdate: 'Cancel',
+    cancelUpdateTooltip: 'Stop the running install (the download may be only partially done)',
     restart: 'Restart Service',
     restartTooltip:
       'Restarting the service will interrupt running tasks. You can send "continue" in chat.',

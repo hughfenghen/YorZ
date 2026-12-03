@@ -1,11 +1,23 @@
 import { describe, expect, it } from 'vitest'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import {
   SystemNotificationCenter,
+  UpdateProcessError,
+  buildInstallEnv,
   compareVersions,
+  describeInstallCommand,
+  describeUpdateError,
+  formatDuration,
   installGlobalPackage,
+  isReleaseAgeBlocked,
+  readTimeoutFromEnv,
+  releaseAgeGuidance,
   resolveGlobalInstallCommand,
   resolveRestartCommand,
   resolveVersionCommand,
+  runProcess,
 } from '../system-notifications.js'
 import { createApp } from '../server.js'
 import { ProjectRegistry } from '../project-registry.js'
@@ -156,6 +168,7 @@ describe('system notifications', () => {
     })
     center.upsertVersionUpdate({ current: '0.4.2', latest: '0.4.3' })
     await center.update('version-update')
+    await center.waitForUpdate()
 
     center.upsertVersionUpdate({ current: '0.4.2', latest: '0.4.4' })
 
@@ -165,16 +178,19 @@ describe('system notifications', () => {
     })
   })
 
-  it('moves version update action to restart-ready after update succeeds', async () => {
+  it('accepts the update in the background and settles to restart-ready afterwards', async () => {
     const center = new SystemNotificationCenter({
       runUpdate: async () => {},
       readInstalledVersion: async () => '0.4.3',
     })
     center.upsertVersionUpdate({ current: '0.4.2', latest: '0.4.3' })
 
-    const item = await center.update('version-update')
+    const accepted = await center.update('version-update')
 
-    expect(item.action).toBe('restart-ready')
+    // 请求不等安装结束：安装可能因为下载上百 MB 的原生二进制而跑很久。
+    expect(accepted.action).toBe('updating')
+    await center.waitForUpdate()
+    expect(center.list()[0]!.action).toBe('restart-ready')
   })
 
   it('installs the concrete latest version instead of the latest tag', async () => {
@@ -188,8 +204,73 @@ describe('system notifications', () => {
     center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
 
     await center.update('version-update')
+    await center.waitForUpdate()
 
     expect(installed).toEqual(['0.14.4'])
+  })
+
+  it('does not spawn a second install while one is already running', async () => {
+    let runs = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const center = new SystemNotificationCenter({
+      runUpdate: async () => {
+        runs += 1
+        await gate
+      },
+      readInstalledVersion: async () => '0.14.4',
+    })
+    center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
+
+    await center.update('version-update')
+    const second = await center.update('version-update')
+
+    expect(runs).toBe(1)
+    expect(second.action).toBe('updating')
+    release()
+    await center.waitForUpdate()
+  })
+
+  it('records install progress into the notification metadata', async () => {
+    const center = new SystemNotificationCenter({
+      runUpdate: async (_version, ctx) => {
+        ctx.onOutput('Progress: resolved 400, reused 380\n')
+        ctx.onOutput('Tarball download average speed is below 64 KiB/s\n')
+      },
+      readInstalledVersion: async () => '0.14.4',
+    })
+    center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
+
+    await center.update('version-update')
+    await center.waitForUpdate()
+
+    const item = center.list()[0]!
+    expect(item.metadata?.updateStartedAt).toMatch(/^\d+$/)
+    expect(item.metadata?.updateCommand).toContain('@yorz/cli@0.14.4')
+    expect(item.metadata?.updateLog).toContain('Progress: resolved 400')
+  })
+
+  it('cancels a running update and reports it as cancelled', async () => {
+    const center = new SystemNotificationCenter({
+      runUpdate: async (_version, ctx) => {
+        await new Promise<void>((_resolve, reject) => {
+          ctx.signal.addEventListener(
+            'abort',
+            () => reject(new UpdateProcessError('更新已取消', 'cancelled')),
+            { once: true },
+          )
+        })
+      },
+    })
+    center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
+
+    await center.update('version-update')
+    const cancelled = await center.cancel('version-update')
+
+    expect(cancelled.action).toBe('update-available')
+    expect(cancelled.metadata?.error).toBe('更新已取消')
   })
 
   it('fails the update when the installed version did not change', async () => {
@@ -199,7 +280,9 @@ describe('system notifications', () => {
     })
     center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
 
-    await expect(center.update('version-update')).rejects.toThrow(/still 0\.14\.2/)
+    await center.update('version-update')
+    await center.waitForUpdate()
+
     expect(center.list()[0]).toMatchObject({
       action: 'update-available',
       metadata: { error: expect.stringContaining('0.14.2') },
@@ -213,9 +296,10 @@ describe('system notifications', () => {
     })
     center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
 
-    const item = await center.update('version-update')
+    await center.update('version-update')
+    await center.waitForUpdate()
 
-    expect(item.action).toBe('restart-ready')
+    expect(center.list()[0]!.action).toBe('restart-ready')
   })
 
   it('surfaces the install failure reason on the notification', async () => {
@@ -226,7 +310,9 @@ describe('system notifications', () => {
     })
     center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
 
-    await expect(center.update('version-update')).rejects.toThrow('ERR_PNPM_META_FETCH_FAIL')
+    await center.update('version-update')
+    await center.waitForUpdate()
+
     expect(center.list()[0]?.metadata?.error).toContain('ERR_PNPM_META_FETCH_FAIL')
   })
 
@@ -239,23 +325,35 @@ describe('system notifications', () => {
       readInstalledVersion: async () => '0.14.4',
     })
     center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
-    await expect(center.update('version-update')).rejects.toThrow('boom')
+    await center.update('version-update')
+    await center.waitForUpdate()
     expect(center.list()[0]?.metadata?.error).toBe('boom')
 
     shouldFail = false
-    const item = await center.update('version-update')
+    await center.update('version-update')
+    await center.waitForUpdate()
 
-    expect(item.action).toBe('restart-ready')
-    expect(item.metadata?.error).toBeUndefined()
+    expect(center.list()[0]?.action).toBe('restart-ready')
+    expect(center.list()[0]?.metadata?.error).toBeUndefined()
   })
 
   it('serves global notification routes', async () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
     const center = new SystemNotificationCenter({
-      runUpdate: async () => {},
+      runUpdate: async () => {
+        await gate
+      },
       readInstalledVersion: async () => '0.4.3',
     })
     center.upsertVersionUpdate({ current: '0.4.2', latest: '0.4.3' })
-    const app = createApp({ registry: new ProjectRegistry(), systemNotifications: center, disableAuth: true })
+    const app = createApp({
+      registry: new ProjectRegistry(),
+      systemNotifications: center,
+      disableAuth: true,
+    })
 
     const list = await app.request('/api/system-notifications')
     expect(list.status).toBe(200)
@@ -265,11 +363,47 @@ describe('system notifications', () => {
       method: 'POST',
     })
     expect(update.status).toBe(200)
-    expect(await update.json()).toMatchObject({ action: 'restart-ready' })
+    expect(await update.json()).toMatchObject({ action: 'updating' })
+
+    release()
+    await center.waitForUpdate()
+    const settled = await app.request('/api/system-notifications')
+    expect(await settled.json()).toMatchObject([{ action: 'restart-ready' }])
 
     const del = await app.request('/api/system-notifications/version-update', { method: 'DELETE' })
     expect(del.status).toBe(200)
     expect(center.list()).toHaveLength(0)
+  })
+
+  it('serves the cancel route', async () => {
+    const center = new SystemNotificationCenter({
+      runUpdate: async (_version, ctx) => {
+        await new Promise<void>((_resolve, reject) => {
+          ctx.signal.addEventListener(
+            'abort',
+            () => reject(new UpdateProcessError('更新已取消', 'cancelled')),
+            { once: true },
+          )
+        })
+      },
+    })
+    center.upsertVersionUpdate({ current: '0.4.2', latest: '0.4.3' })
+    const app = createApp({
+      registry: new ProjectRegistry(),
+      systemNotifications: center,
+      disableAuth: true,
+    })
+
+    await app.request('/api/system-notifications/version-update/update', { method: 'POST' })
+
+    const missing = await app.request('/api/system-notifications/nope/cancel', { method: 'POST' })
+    expect(missing.status).toBe(404)
+
+    const cancel = await app.request('/api/system-notifications/version-update/cancel', {
+      method: 'POST',
+    })
+    expect(cancel.status).toBe(200)
+    expect(await cancel.json()).toMatchObject({ action: 'update-available' })
   })
 })
 
@@ -289,4 +423,97 @@ describe('global install execution', () => {
       await expect(installGlobalPackage('sh', ['-c', 'exit 0'])).resolves.toBeUndefined()
     },
   )
+})
+
+describe('install watchdog', () => {
+  it.skipIf(process.platform === 'win32')(
+    'terminates a silent install command after the idle timeout',
+    async () => {
+      await expect(runProcess('sh', ['-c', 'sleep 30'], { idleTimeoutMs: 200 })).rejects.toThrow(
+        /没有任何输出/,
+      )
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    'terminates the install command after the absolute limit',
+    async () => {
+      await expect(
+        runProcess('sh', ['-c', 'echo hi; sleep 30'], { timeoutMs: 300 }),
+      ).rejects.toThrow(/上限/)
+    },
+  )
+
+  it.skipIf(process.platform === 'win32')('kills the child process on timeout', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'yorz-update-'))
+    const pidFile = join(dir, 'pid')
+    try {
+      await expect(
+        runProcess('sh', ['-c', `echo $$ > ${pidFile}; sleep 5`], { idleTimeoutMs: 200 }),
+      ).rejects.toThrow(/没有任何输出/)
+      const pid = Number((await readFile(pidFile, 'utf8')).trim())
+      expect(Number.isFinite(pid)).toBe(true)
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      // 进程必须已经被终止（不存在），否则就等于「杀不掉」。
+      expect(() => process.kill(pid, 0)).toThrow()
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('reports cancellation instead of a failure', async () => {
+    const controller = new AbortController()
+    const pending = runProcess('sh', ['-c', 'sleep 30'], { signal: controller.signal })
+    setTimeout(() => controller.abort(), 100)
+    await expect(pending).rejects.toThrow(/已取消/)
+  })
+
+  it('reports the failure reason on the update process error', () => {
+    const err = new UpdateProcessError('boom', 'idle-timeout', 'output')
+    expect(err.reason).toBe('idle-timeout')
+    expect(err.output).toBe('output')
+    expect(describeUpdateError(err, '0.14.6')).toContain('可在终端手动执行')
+  })
+
+  it('reads timeout overrides from the environment', () => {
+    const previous = process.env.YORZ_UPDATE_TIMEOUT_MS
+    try {
+      process.env.YORZ_UPDATE_TIMEOUT_MS = '1234'
+      expect(readTimeoutFromEnv('YORZ_UPDATE_TIMEOUT_MS', 60_000)).toBe(1234)
+      process.env.YORZ_UPDATE_TIMEOUT_MS = 'not-a-number'
+      expect(readTimeoutFromEnv('YORZ_UPDATE_TIMEOUT_MS', 60_000)).toBe(60_000)
+      delete process.env.YORZ_UPDATE_TIMEOUT_MS
+      expect(readTimeoutFromEnv('YORZ_UPDATE_TIMEOUT_MS', 60_000)).toBe(60_000)
+    } finally {
+      if (previous === undefined) delete process.env.YORZ_UPDATE_TIMEOUT_MS
+      else process.env.YORZ_UPDATE_TIMEOUT_MS = previous
+    }
+  })
+
+  it('formats durations for the user facing messages', () => {
+    expect(formatDuration(0)).toBe('0 秒')
+    expect(formatDuration(45_000)).toBe('45 秒')
+    expect(formatDuration(65_000)).toBe('1 分 5 秒')
+    expect(formatDuration(120_000)).toBe('2 分钟')
+  })
+
+  it('injects the package manager download speed floor into the install environment', () => {
+    expect(buildInstallEnv()).toEqual({ PNPM_CONFIG_FETCH_MIN_SPEED_KI_BPS: '64' })
+  })
+
+  it('recognises the package manager release-age cooldown and gives an actionable hint', () => {
+    const message = 'ERR_PNPM_MINIMUM_RELEASE_AGE_DENIED 0.14.6 does not meet the minimumReleaseAge'
+    expect(isReleaseAgeBlocked(message)).toBe(true)
+    expect(isReleaseAgeBlocked('ERR_PNPM_META_FETCH_FAIL')).toBe(false)
+    const guidance = releaseAgeGuidance('0.14.6')
+    expect(guidance).toContain('--config.minimum-release-age=0')
+    expect(guidance).toContain('0.14.6')
+    expect(describeUpdateError(new Error(message), '0.14.6')).toContain(
+      '--config.minimum-release-age=0',
+    )
+  })
+
+  it('describes the install command for the user', () => {
+    expect(describeInstallCommand('0.14.6')).toContain('@yorz/cli@0.14.6')
+  })
 })

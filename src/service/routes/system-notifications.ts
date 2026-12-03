@@ -14,7 +14,20 @@ export function createSystemNotificationsRoutes(center: SystemNotificationCenter
 
   app.post('/system-notifications/:id/update', async (c) => {
     try {
+      // 后台受理：安装可能耗时很久（要下载上百 MB 的原生二进制），
+      // 请求不等它结束，终态经 SSE 推送。
       const notification = await center.update(c.req.param('id'))
+      return c.json(notification)
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      const status = message === 'notification not found' ? 404 : 400
+      return c.json({ error: message }, status)
+    }
+  })
+
+  app.post('/system-notifications/:id/cancel', async (c) => {
+    try {
+      const notification = await center.cancel(c.req.param('id'))
       return c.json(notification)
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err)
