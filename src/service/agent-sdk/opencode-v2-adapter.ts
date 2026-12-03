@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
 import type { ChildProcess } from 'node:child_process'
 import { spawnWithoutWindow } from '../process.js'
+import { getLogger } from '../logger.js'
 import { normalizeUsage } from '../telemetry/index.js'
 import { probeOpencodeGeneration, type OpencodeGeneration } from './opencode-binary.js'
 import type {
@@ -48,6 +49,12 @@ import type {
  * Effect Schema 的服务端协议定义；本文件只取其中 HTTP 层的形状，不引入 Effect
  * 运行时。
  */
+
+/**
+ * 适配器侧日志。只记元信息（会话号 / 请求 id / 状态），不记 Agent 的输出正文 ——
+ * 用户会把日志整段贴进 issue。
+ */
+const log = () => getLogger().child('agent-sdk')
 
 // ---------------------------------------------------------------------------
 // 线上数据结构（只声明用到的字段，其余一律忽略）
@@ -109,6 +116,30 @@ interface V2Event {
   id?: string
   type: string
   data?: Record<string, unknown>
+}
+
+/**
+ * 一张待答的 form。
+ *
+ * opencode 2.x 里 Agent 的 `question` 工具不再直接弹窗，而是建一张 form 等人回答；
+ * `metadata.kind === "question"` 表示它来自 `question` 工具（另有两类与 Agent
+ * 无关的 form：websearch provider 选择器、MCP elicitation）。
+ */
+interface V2FormInfo {
+  id: string
+  sessionID?: string
+  title?: string
+  metadata?: Record<string, unknown>
+  fields?: unknown[]
+}
+
+/** 一条待批的权限请求。 */
+interface V2PermissionRequest {
+  id: string
+  sessionID?: string
+  action?: string
+  resources?: string[]
+  metadata?: Record<string, unknown>
 }
 
 /** 一条事件的负载，按 opencode 2.x 的实际字段名索引。 */
@@ -402,8 +433,11 @@ class V2Http {
     }
   }
 
-  async json<T>(path: string, init?: RequestInit & { json?: unknown }): Promise<T> {
-    const { json, ...rest } = init ?? {}
+  async json<T>(
+    path: string,
+    init?: RequestInit & { json?: unknown; allow?: number[] },
+  ): Promise<T> {
+    const { json, allow, ...rest } = init ?? {}
     const res = await fetch(this.baseUrl + path, {
       ...rest,
       headers: this.headers({
@@ -413,7 +447,7 @@ class V2Http {
       body: json !== undefined ? JSON.stringify(json) : rest.body,
     })
     const text = await res.text()
-    if (!res.ok) {
+    if (!res.ok && !(allow ?? []).includes(res.status)) {
       throw new Error(`opencode v2 ${path} 失败（${res.status}）${text ? `: ${text}` : ''}`)
     }
     if (!text) return undefined as T
@@ -530,7 +564,7 @@ class V2EventBus {
   }
 
   private dispatch(event: V2Event): void {
-    const sessionID = str(event.data?.sessionID)
+    const sessionID = eventSessionID(event)
     if (!sessionID) return
     const set = this.handlers.get(sessionID)
     if (!set) return
@@ -593,9 +627,84 @@ function eventErrorMessage(data: EventData): string | undefined {
   return str(error) ?? str(data.message)
 }
 
+/**
+ * 事件所属的会话号。
+ *
+ * 绝大多数事件把会话号平铺在 `data.sessionID`，但 `form.created` 把它**嵌在**
+ * `data.form.sessionID` 里 —— 只认顶层会话号的话，Agent 的交互式提问事件会在
+ * 派发前被丢掉，下面的 turn 就永远等不到回答。
+ */
+function eventSessionID(event: V2Event): string | undefined {
+  const direct = str(event.data?.sessionID)
+  if (direct) return direct
+  const form = event.data?.form
+  if (form && typeof form === 'object') {
+    return str((form as { sessionID?: unknown }).sessionID)
+  }
+  return undefined
+}
+
+/** 从事件负载里读出待答的 form。 */
+function readFormInfo(data: EventData): V2FormInfo | undefined {
+  const raw = data.form
+  if (!raw || typeof raw !== 'object') return undefined
+  const form = raw as V2FormInfo
+  return typeof form.id === 'string' && form.id ? form : undefined
+}
+
+/** 从事件负载里读出待批的权限请求。 */
+function readPermissionRequest(data: EventData): V2PermissionRequest | undefined {
+  const id = str(data.id)
+  if (!id) return undefined
+  const resources = Array.isArray(data.resources) ? data.resources.map((r) => String(r)) : []
+  return {
+    id,
+    sessionID: str(data.sessionID),
+    action: str(data.action),
+    resources,
+    metadata:
+      data.metadata && typeof data.metadata === 'object'
+        ? (data.metadata as Record<string, unknown>)
+        : undefined,
+  }
+}
+
+/**
+ * 保证消息序列是最旧在前。
+ *
+ * 正常路径上服务端按 `order=asc` 返回，页面已经是最旧在前；但万一某个服务端
+ * 忽略了 order 参数（仍按 newest-first 返回），整段时间戳会严格递减 —— 据此
+ * 把它翻回来，免得历史在界面上倒着显示。
+ */
+function ensureOldestFirst(messages: V2Message[]): V2Message[] {
+  const stamped = messages.filter((m) => typeof m.time?.created === 'number')
+  if (stamped.length < 2) return messages
+  for (let i = 1; i < stamped.length; i++) {
+    const prev = stamped[i - 1]!.time!.created as number
+    const cur = stamped[i]!.time!.created as number
+    if (cur >= prev) return messages
+  }
+  return [...messages].reverse()
+}
+
 // ---------------------------------------------------------------------------
 // 会话
 // ---------------------------------------------------------------------------
+
+/**
+ * 取消 `question` 类 form 时给模型的反馈。
+ *
+ * 沿用上游非交互客户端的语义：告诉模型「没人能回答，你自行拿主意继续并说明
+ * 假设」，这样它不会卡在等待上，也不会因为没等到答案而原地打转。
+ */
+const FORM_CANCELLED_FEEDBACK_QUESTION =
+  'YorZ cannot render interactive questions, so the question was cancelled. ' +
+  'Continue without an answer; make reasonable assumptions and state them.'
+
+/** 取消其它类型 form 时的反馈：这类请求本轮不可用。 */
+const FORM_CANCELLED_FEEDBACK_OTHER =
+  'YorZ cancelled this input request because it cannot present it. ' +
+  'Continue without it; state what you assumed.'
 
 /** 一次 turn 期间的事件缓冲：把推送式事件转成异步迭代。 */
 class AsyncQueue<T> implements AsyncIterable<T> {
@@ -631,6 +740,15 @@ class AsyncQueue<T> implements AsyncIterable<T> {
 
 class OpenCodeV2Session implements AgentSession {
   private aborted = false
+  /** 结算待答请求的连续失败次数；累积到上限就强制中断本轮。 */
+  private settleFailures = 0
+  /** 本轮已结算成功的待答请求，避免重复发请求。 */
+  private readonly settled = new Set<string>()
+  /**
+   * 本轮强制收尾的回调（由 `send()` 注入）：服务端都联系不上了时，就不可能再
+   * 有终态事件 —— 必须就地结束队列，否则这个 turn 会永远挂着。
+   */
+  private forceFinish: ((message: string) => void) | null = null
 
   constructor(
     public readonly id: string,
@@ -638,8 +756,123 @@ class OpenCodeV2Session implements AgentSession {
     private readonly runtime: AgentRuntimeConfig = {},
   ) {}
 
+  /**
+   * 结算一张待答的 form：直接取消它。
+   *
+   * opencode 2.x 的 `question` 工具会先申请权限、再建一张 form 等人回答。YorZ
+   * 没有承载这类交互的界面，于是只能取消它 —— 工具随即返回「用户已忽略」，
+   * Agent 才能继续，本轮也才能拿到终态事件、真正结束。
+   */
+  private async settleForm(form: V2FormInfo): Promise<void> {
+    const id = form.id
+    if (!id) return
+    const key = `form:${id}`
+    if (this.settled.has(key)) return
+    const message =
+      form.metadata?.kind === 'question'
+        ? FORM_CANCELLED_FEEDBACK_QUESTION
+        : FORM_CANCELLED_FEEDBACK_OTHER
+    await this.settle(key, 'form', form.title ?? str(form.metadata?.kind), () =>
+      this.adapter.cancelForm(this.id, id, message),
+    )
+  }
+
+  /**
+   * 结算一条待批的权限：放行。
+   *
+   * 放行而不是拒绝，与 YorZ 其它适配器的立场一致（claude 走
+   * `bypassPermissions`，opencode v1 把各权限项设成 `allow`）：拒绝会让 Agent
+   * 的写文件 / 跑命令全部失败，那一轮虽然能收尾，却等于白跑。
+   */
+  private async settlePermission(request: V2PermissionRequest): Promise<void> {
+    const id = request.id
+    if (!id) return
+    const key = `permission:${id}`
+    if (this.settled.has(key)) return
+    await this.settle(key, 'permission', request.action, () =>
+      this.adapter.replyPermission(this.id, id, 'once'),
+    )
+  }
+
+  /** 执行一次结算；失败会被下一轮扫描重试，连续失败到上限则强制中断本轮。 */
+  private async settle(
+    key: string,
+    kind: 'form' | 'permission',
+    label: string | undefined,
+    action: () => Promise<void>,
+  ): Promise<void> {
+    try {
+      await action()
+      this.settled.add(key)
+      this.settleFailures = 0
+      log().info('opencode v2 已结算待答请求', { sessionID: this.id, kind, label })
+    } catch (err) {
+      this.settleFailures += 1
+      log().warn('opencode v2 结算待答请求失败', {
+        sessionID: this.id,
+        kind,
+        label,
+        failures: this.settleFailures,
+        message: err instanceof Error ? err.message : String(err),
+      })
+      if (this.settleFailures >= this.adapter.pendingSettleMaxFailures) {
+        this.settleFailures = 0
+        // 结算一直失败 → 强制中断本轮：YorZ 侧不允许无限等待。
+        log().error('opencode v2 结算待答请求反复失败，中断本轮', { sessionID: this.id })
+        try {
+          await this.adapter.interrupt(this.id)
+        } catch (err) {
+          log().error('opencode v2 中断本轮失败，服务端不可达', {
+            sessionID: this.id,
+            message: err instanceof Error ? err.message : String(err),
+          })
+          // 服务端都联系不上了，不可能再有终态事件：本轮就地收尾。
+          this.forceFinish?.('opencode v2 服务端不可达，本轮已结束')
+        }
+      }
+    }
+  }
+
+  /**
+   * 扫描并结算本会话仍待答的 form / 权限。
+   *
+   * 事件流是易失的（断线即丢），而 form / 权限也可能正好落在订阅建立之前。
+   * 所以除了事件驱动的主路径，还要在 prompt 提交后立刻扫一次、并在 turn 期间
+   * 周期性扫一次 —— 这是「会话永不终止」的最终保险。
+   */
+  private async sweepPending(): Promise<void> {
+    if (this.aborted) return
+    // 两个列表接口各自独立结算：其中一个失败不能连累另一个（`Promise.all`
+    // 会在第一个拒绝时就整体放弃，表单就永远结算不掉）。
+    const [forms, permissions] = await Promise.allSettled([
+      this.adapter.listPendingForms(this.id),
+      this.adapter.listPendingPermissions(this.id),
+    ])
+    if (forms.status === 'fulfilled') {
+      for (const form of forms.value) await this.settleForm(form)
+    } else {
+      log().warn('opencode v2 扫描待答 form 失败', {
+        sessionID: this.id,
+        message: forms.reason instanceof Error ? forms.reason.message : String(forms.reason),
+      })
+    }
+    if (permissions.status === 'fulfilled') {
+      for (const request of permissions.value) await this.settlePermission(request)
+    } else {
+      log().warn('opencode v2 扫描待批权限失败', {
+        sessionID: this.id,
+        message:
+          permissions.reason instanceof Error
+            ? permissions.reason.message
+            : String(permissions.reason),
+      })
+    }
+  }
+
   async *send(prompt: string, opts?: SendOptions): AsyncIterable<AgentEvent> {
     this.aborted = false
+    // 失败计数按轮次计：上一轮的失败不该拖累这一轮。
+    this.settleFailures = 0
     if (opts?.signal?.aborted) return
     opts?.signal?.addEventListener('abort', () => void this.abortInternal(), { once: true })
 
@@ -680,6 +913,12 @@ class OpenCodeV2Session implements AgentSession {
       if (turnFinished) return
       turnFinished = true
       queue.close()
+    }
+
+    // 服务端不可达时用来就地收尾的出口。
+    this.forceFinish = (message: string) => {
+      queue.push({ type: 'error', message })
+      finish()
     }
 
     const unsubscribe = bus.subscribe(this.id, (event) => {
@@ -777,10 +1016,30 @@ class OpenCodeV2Session implements AgentSession {
           finish()
           break
         }
+        case 'form.created': {
+          // Agent 的交互式提问：建了一张 form 等人回答。YorZ 没有承载它的界面，
+          // 必须主动结算掉 —— 否则工具永远不返回，本轮也就永远不结束。
+          const form = readFormInfo(data)
+          if (form) void this.settleForm(form)
+          break
+        }
+        case 'permission.asked': {
+          // `question` 工具在建 form 之前会先申请权限；这一步同样会阻塞。
+          const request = readPermissionRequest(data)
+          if (request) void this.settlePermission(request)
+          break
+        }
         default:
           break
       }
     })
+
+    // 事件流是易失的，断线即丢；周期性扫描是「永不终止」的最终保险。
+    const sweepTimer = setInterval(() => {
+      void this.sweepPending()
+    }, this.adapter.pendingSweepIntervalMs)
+    // 别让这个定时器拖住进程退出。
+    sweepTimer.unref?.()
 
     try {
       const model = parseQualifiedModel(this.runtime.model)
@@ -788,6 +1047,8 @@ class OpenCodeV2Session implements AgentSession {
         model,
         variant: this.runtime.reasoningEffort,
       })
+      // 补偿事件流的竞态窗口：提交 prompt 前后落下的待答请求，这里立刻补扫一次。
+      void this.sweepPending()
     } catch (err) {
       queue.push({ type: 'error', message: err instanceof Error ? err.message : String(err) })
       finish()
@@ -799,6 +1060,8 @@ class OpenCodeV2Session implements AgentSession {
         yield event
       }
     } finally {
+      clearInterval(sweepTimer)
+      this.forceFinish = null
       unsubscribe()
     }
   }
@@ -834,6 +1097,15 @@ export interface OpenCodeV2AdapterOptions {
   modelCatalogWarmupMs?: number
   /** 上面那次等待的轮询间隔（毫秒）。 */
   modelCatalogRetryMs?: number
+  /**
+   * turn 期间扫描「待答请求」的间隔（毫秒）。事件流是易失的，扫描是兜底。
+   * 生产用默认值；测试用短间隔。
+   */
+  pendingSweepIntervalMs?: number
+  /**
+   * 结算待答请求连续失败多少次后强制中断本轮。默认 3 次。
+   */
+  pendingSettleMaxFailures?: number
 }
 
 /**
@@ -845,6 +1117,14 @@ export interface OpenCodeV2AdapterOptions {
 const MODEL_CATALOG_WARMUP_MS = 8_000
 /** 冷启动轮询 `/api/model` 的间隔（毫秒）。 */
 const MODEL_CATALOG_RETRY_MS = 250
+/** turn 期间扫描待答请求的间隔（毫秒）。 */
+const PENDING_SWEEP_INTERVAL_MS = 15_000
+/** 结算待答请求连续失败多少次后强制中断本轮。 */
+const PENDING_SETTLE_MAX_FAILURES = 3
+/** 消息历史单页上限：服务端硬上限 200，超过会被以 400 拒绝。 */
+const MESSAGE_PAGE_LIMIT = 200
+/** 消息历史翻页上限：兜底，防止异常数据把一次读取拖成无界循环。 */
+const MESSAGE_MAX_PAGES = 50
 
 export class OpenCodeV2Adapter implements AgentSdkAdapter {
   readonly kind = 'opencode-v2' as const
@@ -859,6 +1139,16 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   private bus: V2EventBus | null = null
   /** 服务端是否已经预热过模型目录（预热后 `GET /api/model` 才会立即返回数据）。 */
   private catalogWarm = false
+
+  /** turn 期间扫描待答请求的间隔（毫秒）。 */
+  get pendingSweepIntervalMs(): number {
+    return this.options.pendingSweepIntervalMs ?? PENDING_SWEEP_INTERVAL_MS
+  }
+
+  /** 结算待答请求连续失败多少次后强制中断本轮。 */
+  get pendingSettleMaxFailures(): number {
+    return this.options.pendingSettleMaxFailures ?? PENDING_SETTLE_MAX_FAILURES
+  }
 
   constructor(
     private readonly cwd: string,
@@ -972,14 +1262,53 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
     }))
   }
 
+  /**
+   * 读一个会话的**完整**消息历史。
+   *
+   * `GET /api/session/{id}/message` 是分页接口：`limit` 缺省时只回**一页**
+   * （服务端默认 50 条），`order` 缺省是 newest-first。只发一次无参请求的话，
+   * 超过一页的会话在刷新后就会丢掉全部旧历史 —— 所以这里按游标把整条时间线
+   * 走完：首屏 `order=asc`（直接拿到最旧在前），后续页只带 `cursor`（协议明确
+   * 不要与 order 组合）。
+   */
   async getMessages(id: string): Promise<NormalizedMessage[]> {
     const { http } = await this.ensure()
-    const res = await http.json<{ data?: V2Message[] }>(`/api/session/${id}/message`)
-    // 2.x 的 message 列表是**倒序**的（newest-first）：最新的 idle / assistant 排在
-    // 最前，本轮用户提问反而在最后。GUI 按数组顺序渲染（messagesToParts →
-    // groupParts），原样透传会把 Agent 回复画在用户问题上方，所以这里翻回
+    const raw: V2Message[] = []
+    let cursor: string | undefined
+    for (let page = 0; page < MESSAGE_MAX_PAGES; page += 1) {
+      const query = new URLSearchParams({ limit: String(MESSAGE_PAGE_LIMIT) })
+      if (cursor) query.set('cursor', cursor)
+      else query.set('order', 'asc')
+      let res: { data?: V2Message[]; cursor?: { next?: string } }
+      try {
+        res = await http.json<{ data?: V2Message[]; cursor?: { next?: string } }>(
+          `/api/session/${id}/message?${query.toString()}`,
+        )
+      } catch (err) {
+        // 首页失败要如实报错；翻页失败则保留已经拿到的部分历史 —— 半截历史远好过
+        // 整个读取失败。
+        if (page === 0) throw err
+        log().warn('opencode v2 消息翻页失败，保留已取到的历史', {
+          sessionId: id,
+          page,
+          message: err instanceof Error ? err.message : String(err),
+        })
+        break
+      }
+      raw.push(...(res.data ?? []))
+      cursor = res.cursor?.next
+      if (!cursor) break
+      if (page === MESSAGE_MAX_PAGES - 1) {
+        log().warn('opencode v2 消息历史达到翻页上限，已截断', {
+          sessionId: id,
+          pages: MESSAGE_MAX_PAGES,
+          messages: raw.length,
+        })
+      }
+    }
+    // GUI 按数组顺序渲染（messagesToParts → groupParts），所以这里必须是
     // oldest-first，与其它适配器、以及 `NormalizedMessage[]` 的契约保持一致。
-    const messages = [...(res.data ?? [])].reverse()
+    const messages = ensureOldestFirst(raw)
     const out: NormalizedMessage[] = []
     for (const message of messages) {
       if (message.type === 'user') {
@@ -1006,6 +1335,48 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
       }
     }
     return out
+  }
+
+  /** 取消一张待答的 form：让工具立刻返回，本轮得以继续。 */
+  async cancelForm(sessionID: string, formID: string, message: string): Promise<void> {
+    const { http } = await this.ensure()
+    const query = new URLSearchParams({ message })
+    await http.json(`/api/session/${sessionID}/form/${formID}?${query.toString()}`, {
+      method: 'DELETE',
+      // 409 = 已经结算过（幂等），不算失败。
+      allow: [409],
+    })
+  }
+
+  /** 答复一条待批的权限请求。 */
+  async replyPermission(
+    sessionID: string,
+    requestID: string,
+    decision: 'once' | 'always' | 'reject',
+    message?: string,
+  ): Promise<void> {
+    const { http } = await this.ensure()
+    await http.json(`/api/session/${sessionID}/permission/${requestID}/reply`, {
+      method: 'POST',
+      json: { decision, ...(message ? { message } : {}) },
+      allow: [409],
+    })
+  }
+
+  /** 本会话仍待答的 form（已结算的不会出现在这里）。 */
+  async listPendingForms(sessionID: string): Promise<V2FormInfo[]> {
+    const { http } = await this.ensure()
+    const res = await http.json<{ data?: V2FormInfo[] }>(`/api/session/${sessionID}/form`)
+    return res.data ?? []
+  }
+
+  /** 本会话仍待批的权限请求（已答复的不会出现在这里）。 */
+  async listPendingPermissions(sessionID: string): Promise<V2PermissionRequest[]> {
+    const { http } = await this.ensure()
+    const res = await http.json<{ data?: V2PermissionRequest[] }>(
+      `/api/session/${sessionID}/permission`,
+    )
+    return res.data ?? []
   }
 
   capabilities(): Capabilities {

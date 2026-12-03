@@ -566,4 +566,451 @@ describe('OpenCodeV2Adapter', () => {
     ])
     await adapter.dispose()
   })
+
+  // -------------------------------------------------------------------------
+  // 历史消息翻页（`GET /api/session/{id}/message` 缺省只回一页 50 条）
+  // -------------------------------------------------------------------------
+
+  it('walks the whole message timeline through the cursor', async () => {
+    const events = makeEventStream()
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      })
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      const cursor = new URL(url).searchParams.get('cursor')
+      if (!cursor) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              { id: 'm1', type: 'user', text: '问题', time: { created: 10 } },
+              {
+                id: 'm2',
+                type: 'assistant',
+                time: { created: 20 },
+                content: [{ type: 'text', text: '答案' }],
+              },
+            ],
+            cursor: { next: 'CURSOR2' },
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: 'm3',
+              type: 'assistant',
+              time: { created: 30 },
+              content: [{ type: 'text', text: '更晚的答案' }],
+            },
+          ],
+          cursor: {},
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', { cli: '/fake/opencode' })
+    const messages = await adapter.getMessages('ses_1')
+    expect(messages.map((m) => (m.parts[0] as { text: string }).text)).toEqual([
+      '问题',
+      '答案',
+      '更晚的答案',
+    ])
+
+    const messageCalls = calls.filter((c) => c.url.includes('/api/session/ses_1/message'))
+    expect(messageCalls).toHaveLength(2)
+    // 首屏要最旧在前，且单页取满（服务端硬上限 200）。
+    expect(messageCalls[0]!.url).toContain('order=asc')
+    expect(messageCalls[0]!.url).toContain('limit=200')
+    // 续页只带 cursor：协议明确 cursor 不能与 order 组合。
+    expect(messageCalls[1]!.url).toContain('cursor=CURSOR2')
+    expect(messageCalls[1]!.url).not.toContain('order=')
+    await adapter.dispose()
+  })
+
+  it('keeps the pages already fetched when a later page fails', async () => {
+    const events = makeEventStream()
+    vi.stubGlobal('fetch', async (input: string | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (new URL(url).searchParams.get('cursor')) {
+        return new Response('{"_tag":"InvalidCursorError"}', { status: 400 })
+      }
+      return new Response(
+        JSON.stringify({
+          data: [{ id: 'm1', type: 'user', text: '问题', time: { created: 10 } }],
+          cursor: { next: 'BROKEN' },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      )
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', { cli: '/fake/opencode' })
+    // 半截历史远好过整个读取失败。
+    const messages = await adapter.getMessages('ses_1')
+    expect(messages).toEqual([{ role: 'user', parts: [{ type: 'text', text: '问题' }], ts: 10 }])
+    await adapter.dispose()
+  })
+
+  // -------------------------------------------------------------------------
+  // 交互式提问 / 权限请求：结算掉它们，本轮才不会永不终止
+  // -------------------------------------------------------------------------
+
+  it('cancels a pending question form so the turn can finish', async () => {
+    const events = makeEventStream()
+    const calls = installFetch(
+      {
+        // 具体的 form 路由必须排在列表路由前面：假 fetch 按插入顺序命中。
+        '/api/session/ses_1/form/frm_1': {},
+        '/api/session/ses_1/form': { data: [] },
+        '/api/session/ses_1/permission': { data: [] },
+        '/api/session/ses_1/prompt': { data: { id: 'msg_1' } },
+      },
+      events,
+    )
+    const adapter = new OpenCodeV2Adapter('/repo', { cli: '/fake/opencode' })
+    const session = await adapter.resumeSession('ses_1')
+
+    const seen: string[] = []
+    const turn = (async () => {
+      for await (const event of session.send('ask me')) seen.push(event.type)
+    })()
+
+    await waitForPromptLanding(calls)
+    // `form.created` 的会话号嵌在 data.form 里 —— 事件必须能送达订阅者。
+    events.push({
+      id: 'e1',
+      type: 'form.created',
+      data: {
+        form: {
+          id: 'frm_1',
+          sessionID: 'ses_1',
+          title: 'Questions',
+          metadata: { kind: 'question' },
+          fields: [{ key: 'q0', type: 'string' }],
+        },
+      },
+    })
+
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/form/frm_1'))).toBe(true)
+    })
+    const cancel = calls.find((c) => c.method === 'DELETE' && c.url.includes('/form/frm_1'))!
+    // 取消要带上给模型的反馈，否则它会原地打转。
+    const feedback = new URL(cancel.url).searchParams.get('message')
+    expect(feedback).toContain('Continue without an answer')
+
+    events.push({ id: 'e2', type: 'session.execution.succeeded', data: { sessionID: 'ses_1' } })
+    await turn
+    expect(seen).toContain('turn-completed')
+    await adapter.dispose()
+  })
+
+  it('replies to a pending permission request instead of leaving it hanging', async () => {
+    const events = makeEventStream()
+    const calls = installFetch(
+      {
+        '/api/session/ses_1/permission/per_1/reply': {},
+        '/api/session/ses_1/permission': { data: [] },
+        '/api/session/ses_1/form': { data: [] },
+        '/api/session/ses_1/prompt': { data: { id: 'msg_1' } },
+      },
+      events,
+    )
+    const adapter = new OpenCodeV2Adapter('/repo', { cli: '/fake/opencode' })
+    const session = await adapter.resumeSession('ses_1')
+
+    const turn = (async () => {
+      for await (const _event of session.send('ask me')) {
+        // 等终态
+      }
+    })()
+
+    await waitForPromptLanding(calls)
+    events.push({
+      id: 'e1',
+      type: 'permission.asked',
+      data: { id: 'per_1', sessionID: 'ses_1', action: 'question', resources: ['*'] },
+    })
+
+    await vi.waitFor(() => {
+      expect(
+        calls.some((c) => c.method === 'POST' && c.url.includes('/permission/per_1/reply')),
+      ).toBe(true)
+    })
+    const reply = calls.find(
+      (c) => c.method === 'POST' && c.url.includes('/permission/per_1/reply'),
+    )!
+    expect(reply.body).toEqual({ decision: 'once' })
+
+    events.push({ id: 'e2', type: 'session.execution.succeeded', data: { sessionID: 'ses_1' } })
+    await turn
+    await adapter.dispose()
+  })
+
+  it('settles pending requests the post-prompt sweep discovers', async () => {
+    const events = makeEventStream()
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      })
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url.includes('/api/session/ses_1/form/frm_2')) {
+        return new Response('', { status: 204 })
+      }
+      if (url.includes('/api/session/ses_1/form')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'frm_2',
+                sessionID: 'ses_1',
+                title: 'Questions',
+                metadata: { kind: 'question' },
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/session/ses_1/permission')) {
+        return new Response(JSON.stringify({ data: [] }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/session/ses_1/prompt')) {
+        return new Response(JSON.stringify({ data: { id: 'msg_1' } }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ _tag: 'NotFound' }), { status: 404 })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', { cli: '/fake/opencode' })
+    const session = await adapter.resumeSession('ses_1')
+
+    const turn = (async () => {
+      for await (const _event of session.send('ask me')) {
+        // 等终态
+      }
+    })()
+
+    await waitForPromptLanding(calls)
+    // 事件流没送来，但服务端已经有待答的 form：补偿扫描必须把它结算掉。
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/form/frm_2'))).toBe(true)
+    })
+
+    events.push({ id: 'e1', type: 'session.execution.succeeded', data: { sessionID: 'ses_1' } })
+    await turn
+    await adapter.dispose()
+  })
+
+  it('keeps sweeping pending requests while the turn is in flight', async () => {
+    const events = makeEventStream()
+    const calls: FetchCall[] = []
+    let formLists = 0
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      })
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url.includes('/api/session/ses_1/form/frm_9')) {
+        return new Response('', { status: 204 })
+      }
+      if (url.includes('/api/session/ses_1/form')) {
+        formLists += 1
+        // 首扫（prompt 提交后的补偿扫描）没有待答项；周期扫描才看得到它。
+        const data =
+          formLists === 1
+            ? []
+            : [
+                {
+                  id: 'frm_9',
+                  sessionID: 'ses_1',
+                  title: 'Questions',
+                  metadata: { kind: 'question' },
+                },
+              ]
+        return new Response(JSON.stringify({ data }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/session/ses_1/permission')) {
+        return new Response(JSON.stringify({ data: [] }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/session/ses_1/prompt')) {
+        return new Response(JSON.stringify({ data: { id: 'msg_1' } }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ _tag: 'NotFound' }), { status: 404 })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', {
+      cli: '/fake/opencode',
+      pendingSweepIntervalMs: 10,
+    })
+    const session = await adapter.resumeSession('ses_1')
+
+    const turn = (async () => {
+      for await (const _event of session.send('ask me')) {
+        // 等终态
+      }
+    })()
+
+    await waitForPromptLanding(calls)
+    // 事件流是易失的：周期扫描是「永不终止」的最终保险。
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.method === 'DELETE' && c.url.includes('/form/frm_9'))).toBe(true)
+    })
+
+    events.push({ id: 'e1', type: 'session.execution.succeeded', data: { sessionID: 'ses_1' } })
+    await turn
+    await adapter.dispose()
+  })
+
+  it('interrupts the session when settling a pending request keeps failing', async () => {
+    const events = makeEventStream()
+    const calls: FetchCall[] = []
+    vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      calls.push({
+        url,
+        method: init?.method ?? 'GET',
+        body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      })
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url.includes('/api/session/ses_1/interrupt')) {
+        return new Response('', { status: 204 })
+      }
+      if (url.includes('/api/session/ses_1/form/frm_x')) {
+        return new Response('{"error":"boom"}', { status: 500 })
+      }
+      if (url.includes('/api/session/ses_1/form')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'frm_x',
+                sessionID: 'ses_1',
+                title: 'Questions',
+                metadata: { kind: 'question' },
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/api/session/ses_1/permission')) {
+        return new Response(JSON.stringify({ data: [] }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/session/ses_1/prompt')) {
+        return new Response(JSON.stringify({ data: { id: 'msg_1' } }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      return new Response(JSON.stringify({ _tag: 'NotFound' }), { status: 404 })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', {
+      cli: '/fake/opencode',
+      pendingSweepIntervalMs: 10,
+      pendingSettleMaxFailures: 2,
+    })
+    const session = await adapter.resumeSession('ses_1')
+
+    const turn = (async () => {
+      for await (const _event of session.send('ask me')) {
+        // 等终态
+      }
+    })()
+
+    await waitForPromptLanding(calls)
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url.includes('/api/session/ses_1/interrupt'))).toBe(true)
+    })
+
+    // 服务端收到中断后回一个终态事件。
+    events.push({ id: 'e1', type: 'session.execution.interrupted', data: { sessionID: 'ses_1' } })
+    await turn
+    await adapter.dispose()
+  })
+
+  it('ends the turn locally when neither settling nor interrupting reaches the server', async () => {
+    const events = makeEventStream()
+    vi.stubGlobal('fetch', async (input: string | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.endsWith('/api/event')) {
+        return new Response(events.stream, { headers: { 'content-type': 'text/event-stream' } })
+      }
+      if (url.includes('/api/session/ses_1/prompt')) {
+        return new Response(JSON.stringify({ data: { id: 'msg_1' } }), {
+          headers: { 'content-type': 'application/json' },
+        })
+      }
+      if (url.includes('/api/session/ses_1/form/frm_x')) {
+        // 结算失败。
+        return new Response('{"error":"down"}', { status: 500 })
+      }
+      if (url.includes('/api/session/ses_1/form')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'frm_x',
+                sessionID: 'ses_1',
+                title: 'Questions',
+                metadata: { kind: 'question' },
+              },
+            ],
+          }),
+          { headers: { 'content-type': 'application/json' } },
+        )
+      }
+      // 结算与中断都失败 = 服务端不可达。
+      return new Response('{"error":"down"}', { status: 500 })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', {
+      cli: '/fake/opencode',
+      pendingSweepIntervalMs: 10,
+      pendingSettleMaxFailures: 1,
+    })
+    const session = await adapter.resumeSession('ses_1')
+
+    const errors: string[] = []
+    const turn = (async () => {
+      for await (const event of session.send('ask me')) {
+        if (event.type === 'error') errors.push(event.message)
+      }
+    })()
+
+    // 服务端一个终态事件都不会来：本轮也必须自己收尾，不能永远挂着。
+    await turn
+    expect(errors).toHaveLength(1)
+    await adapter.dispose()
+  })
 })

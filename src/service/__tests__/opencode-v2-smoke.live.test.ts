@@ -88,4 +88,41 @@ describe('OpenCodeV2Adapter live smoke', () => {
     },
     300_000,
   )
+
+  /**
+   * `question` 工具（用户的「方案选择」场景）必须自己收尾。
+   *
+   * opencode 2.x 里这个工具先申请权限、再建一张 form 等人回答；YorZ 没有承载
+   * 它的界面，于是适配器主动结算掉。修复前这一轮会永远挂在工具调用上（实测
+   * 超过 240 秒不终止），所以这里守住「turn 必须有终态」。
+   */
+  it.skipIf(!live)(
+    'settles the question tool instead of hanging the turn forever',
+    async () => {
+      const adapter = new OpenCodeV2Adapter(process.cwd())
+      const session = await adapter.createSession({ title: 'YorZ v2 question 工具回归' })
+
+      const seen: string[] = []
+      const tools: string[] = []
+      let completed = false
+      for await (const event of session.send(
+        'Use the question tool to ask me exactly one multiple-choice question with two options: "A" and "B". Do not guess the answer yourself.',
+      )) {
+        seen.push(event.type)
+        if (event.type === 'tool-use') tools.push(event.name)
+        if (event.type === 'turn-completed') completed = true
+        if (event.type === 'error') throw new Error(event.message)
+      }
+
+      // 这一轮必须自己结束。
+      expect(completed).toBe(true)
+      // 模型真的用了 question 工具时，它必须拿到结果（说明问题被结算掉了）。
+      if (tools.includes('question')) {
+        expect(seen).toContain('tool-result')
+      }
+
+      await adapter.dispose()
+    },
+    300_000,
+  )
 })
