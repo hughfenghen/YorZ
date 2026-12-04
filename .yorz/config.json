@@ -1,8 +1,7 @@
 {
   "version": 1,
   "agent": {
-    "kind": "opencode-v2",
-    "model": "minimax-cn/MiniMax-M3.1-Flash"
+    "kind": "inherit"
   },
   "specsDir": ".yorz/specs",
   "commands": [
