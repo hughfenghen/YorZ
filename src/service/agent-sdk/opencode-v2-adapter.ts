@@ -379,6 +379,13 @@ export async function resolveOpenCodeV2Cli(
 // ---------------------------------------------------------------------------
 
 const SERVER_BOOT_TIMEOUT_MS = 30_000
+/**
+ * 关闭服务端时等待其退出的宽限期（毫秒）。
+ *
+ * opencode 收到 SIGTERM 后约 0.1~0.5s 内退出（它自己会走优雅关闭路径），
+ * 2s 足够宽裕；超时就升级为 SIGKILL，保证不留下孤儿进程。
+ */
+const SERVER_CLOSE_TIMEOUT_MS = 2_000
 
 /**
  * opencode 2.x 的本地服务端。
@@ -388,6 +395,9 @@ const SERVER_BOOT_TIMEOUT_MS = 30_000
  * `OPENCODE_SERVER_PASSWORD`，这样密码不依赖 stdout 解析（解析只作为兜底）。
  */
 export class OpenCodeV2Server {
+  /** 是否已经关闭过（close 幂等）。 */
+  private closed = false
+
   private constructor(
     readonly url: string,
     readonly password: string,
@@ -461,9 +471,71 @@ export class OpenCodeV2Server {
     return new OpenCodeV2Server(url, password, proc)
   }
 
-  close(): void {
-    this.proc.kill()
+  /**
+   * 关闭服务端。
+   *
+   * 先发 SIGTERM —— opencode 自己有优雅退出路径（日志里的 `shutdown started`），
+   * 让它把监听器与 watcher 收干净；等它真的退出；宽限期内没退出再补 SIGKILL。
+   *
+   * 「只发信号不等待」是不够的：YorZ Service 紧接着就 `process.exit(0)`，
+   * 父进程一走，子进程会被 init 收养继续跑（占着端口与内存），表现就是
+   * 「停服后仍然残留 opencode 进程」。
+   */
+  async close(timeoutMs: number = SERVER_CLOSE_TIMEOUT_MS): Promise<void> {
+    if (this.closed) return
+    this.closed = true
+    const proc = this.proc
+    if (hasChildExited(proc)) return
+    const exited = waitForChildExit(proc)
+    try {
+      proc.kill('SIGTERM')
+    } catch {
+      // 进程可能已经没了。
+      return
+    }
+    const stopped = await Promise.race([
+      exited.then(() => true),
+      sleep(timeoutMs).then(() => false),
+    ])
+    if (!stopped) {
+      // 没在宽限期内退出：升级为 SIGKILL，绝不把孤儿留给 init。
+      try {
+        proc.kill('SIGKILL')
+      } catch {
+        // 已经退出。
+      }
+    }
   }
+}
+
+/**
+ * 子进程是否已经退出。
+ *
+ * 真实 ChildProcess：正常退出后 `exitCode` 是数字，被信号杀死后 `signalCode`
+ * 是信号名，未退出时两者都是 null。测试替身没有这两个字段（undefined），按
+ * 「还在跑」处理，否则关闭逻辑会被整个跳过。
+ */
+function hasChildExited(proc: ChildProcess): boolean {
+  return proc.exitCode != null || proc.signalCode != null
+}
+
+/** 等子进程退出（已退出则立即 resolve）。 */
+function waitForChildExit(proc: ChildProcess): Promise<void> {
+  if (hasChildExited(proc)) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const done = () => {
+      proc.off('exit', done)
+      proc.off('error', done)
+      resolve()
+    }
+    proc.once('exit', done)
+    proc.once('error', done)
+  })
+}
+
+/** 等待指定毫秒。 */
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 // ---------------------------------------------------------------------------
@@ -1164,6 +1236,11 @@ export interface OpenCodeV2AdapterOptions {
    * 结算待答请求连续失败多少次后强制中断本轮。默认 3 次。
    */
   pendingSettleMaxFailures?: number
+  /**
+   * 关闭服务端时等待其退出的宽限期（毫秒）。超时后升级为 SIGKILL。
+   * 默认 2000；测试可用更小的值。
+   */
+  serverCloseTimeoutMs?: number
 }
 
 /**
@@ -1194,6 +1271,13 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   }
 
   private booting: Promise<{ server: OpenCodeV2Server; http: V2Http }> | null = null
+  /**
+   * 本适配器启动过的**所有**服务端实例。
+   *
+   * dispose 必须把它们全部关掉：只关最后一个的话，其余的会被 init 收养，
+   * 变成停服后残留的 opencode 进程。
+   */
+  private readonly servers = new Set<OpenCodeV2Server>()
   private bus: V2EventBus | null = null
   /** 服务端是否已经预热过模型目录（预热后 `GET /api/model` 才会立即返回数据）。 */
   private catalogWarm = false
@@ -1213,21 +1297,44 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
     private readonly options: OpenCodeV2AdapterOptions = {},
   ) {}
 
-  /** 启动本地 v2 服务端；失败时重置，允许下次重试。 */
-  private async ensure(): Promise<{ server: OpenCodeV2Server; http: V2Http }> {
+  /**
+   * 启动本地 v2 服务端（单飞）。
+   *
+   * `this.booting` 必须在任何 await **之前**赋值。原来这里是
+   * `if (!this.booting) { const cli = await resolveOpenCodeV2Cli(); ... }`——
+   * 探测 CLI 要跑 `opencode --version`（实测几百毫秒），这段时间里
+   * `this.booting` 仍是 null，第二个并发调用就会**再开一个服务端**。
+   * 而 `dispose()` 只能关掉最后赋值的那一个，多出来的那个就变成没人管的
+   * 孤儿进程：停服后仍然残留 opencode，且它会一直占着端口和内存。
+   *
+   * 典型触发场景：GUI 同一时刻既建会话又拉模型目录（两者都走 ensure()）。
+   */
+  private ensure(): Promise<{ server: OpenCodeV2Server; http: V2Http }> {
     if (!this.booting) {
-      const cli = this.options.cli ?? (await resolveOpenCodeV2Cli())
-      if (!cli) throw new Error(this.cliNotFoundMessage())
-      this.catalogWarm = false
-      this.booting = OpenCodeV2Server.start(cli).then((server) => ({
-        server,
-        http: new V2Http(server.url, server.password, this.cwd),
-      }))
-      this.booting.catch(() => {
-        this.booting = null
+      // boot() 是 async：调用即返回 promise，赋值在同一个同步块内完成，
+      // 中间没有 await，别的并发调用看不到「半成品」的 booting。
+      const booting = this.boot()
+      this.booting = booting
+      // 启动失败时清空，允许下次重试。
+      booting.catch(() => {
+        if (this.booting === booting) this.booting = null
       })
     }
     return this.booting
+  }
+
+  /** 真正拉起服务端的流程（可能失败）。 */
+  private async boot(): Promise<{ server: OpenCodeV2Server; http: V2Http }> {
+    const cli = this.options.cli ?? (await resolveOpenCodeV2Cli())
+    if (!cli) throw new Error(this.cliNotFoundMessage())
+    this.catalogWarm = false
+    const server = await OpenCodeV2Server.start(cli)
+    // 登记到实例列表：dispose 要能关掉**每一个**被启动过的服务端。
+    this.servers.add(server)
+    return {
+      server,
+      http: new V2Http(server.url, server.password, this.cwd),
+    }
   }
 
   /**
@@ -1509,12 +1616,19 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
     this.bus?.dispose()
     this.bus = null
     this.catalogWarm = false
-    if (!this.booting) return
-    try {
-      const { server } = await this.booting
-      server.close()
-    } catch {
-      // best-effort
+    // 等正在启动的服务端起来：它会把自己登记进 servers，下面的循环才收得到。
+    if (this.booting) {
+      await this.booting.catch(() => {
+        // 启动失败：没有活着的服务端要关。
+      })
+    }
+    // 关掉**每一个**启动过的服务端，而不是只有最后一个。
+    const servers = [...this.servers]
+    this.servers.clear()
+    for (const server of servers) {
+      await server.close(this.options.serverCloseTimeoutMs).catch(() => {
+        // best-effort
+      })
     }
     this.booting = null
   }

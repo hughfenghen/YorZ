@@ -68,6 +68,24 @@ describe('ProjectRegistry', () => {
     expect(a).toBe(b)
   })
 
+  it('getOrCreate materializes once for concurrent callers', async () => {
+    const reg = await newRegistry()
+    const projDir = await newProjectDir()
+    const { entry } = await reg.add(projDir)
+    // 物化是异步的（要读配置、建 watcher），而缓存只在物化**结束后**才写入。
+    // 没有单飞保护时，每个并发请求都会造出一个完整的项目实例——各自带一套
+    // SessionManager 与 Agent 适配器，也就是各自拉起一个 opencode 服务端；
+    // 缓存只留最后一个，其余的永远不会被 close()，它们的服务端就变成了
+    // 「停服后仍然残留的 opencode 进程」。
+    const [a, b, c] = await Promise.all([
+      reg.getOrCreate(entry.id),
+      reg.getOrCreate(entry.id),
+      reg.getOrCreate(entry.id),
+    ])
+    expect(a).toBe(b)
+    expect(b).toBe(c)
+  })
+
   it('remove() closes the instance and removes from config', async () => {
     const reg = await newRegistry()
     const projDir = await newProjectDir()

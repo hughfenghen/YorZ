@@ -60,6 +60,8 @@ function errMessage(err: unknown): string {
  */
 export class AdapterRegistry {
   private readonly byId = new Map<AgentId, AgentSdkAdapter>()
+  /** 正在创建中的适配器：id -> promise。并发解析共用同一次创建。 */
+  private readonly pending = new Map<AgentId, Promise<AgentSdkAdapter>>()
   private defsPromise: Promise<Map<string, ExternalAgentDef>> | null = null
 
   constructor(
@@ -78,33 +80,49 @@ export class AdapterRegistry {
     return this.defsPromise
   }
 
-  /** Resolve (and cache) the adapter for an id, falling back to claude. */
+  /**
+   * Resolve (and cache) the adapter for an id, falling back to claude.
+   *
+   * 同 id 的并发解析必须共用**同一次**创建：每个适配器实例都会拉起自己的
+   * 服务端进程（opencode v2 是每适配器一个），造出多个实例就等于多开几个
+   * 服务端，而 `dispose()` 只能回收 byId 里留下的那一个。
+   */
   async get(id: AgentId): Promise<AgentSdkAdapter> {
     const cached = this.byId.get(id)
     if (cached) return cached
-    let adapter: AgentSdkAdapter
-    if (isBuiltinAgentId(id)) {
-      adapter = BUILTIN_FACTORIES[id](this.cwd)
-    } else {
-      const def = (await this.externalDefs()).get(id)
-      if (!def) {
-        log().warn('unknown agent id; falling back to claude', { id })
-        adapter = BUILTIN_FACTORIES.claude(this.cwd)
-      } else {
-        try {
-          adapter = await this.buildExternal(def)
-        } catch (err) {
-          log().error('external agent failed to load; falling back to claude', {
-            id: def.id,
-            module: def.module,
-            message: errMessage(err),
-          })
-          adapter = BUILTIN_FACTORIES.claude(this.cwd)
-        }
-      }
+    const inFlight = this.pending.get(id)
+    if (inFlight) return inFlight
+    const promise = this.create(id)
+    this.pending.set(id, promise)
+    try {
+      const adapter = await promise
+      this.byId.set(id, adapter)
+      return adapter
+    } finally {
+      if (this.pending.get(id) === promise) this.pending.delete(id)
     }
-    this.byId.set(id, adapter)
-    return adapter
+  }
+
+  /** 真正创建适配器（可能回退到 claude）。 */
+  private async create(id: AgentId): Promise<AgentSdkAdapter> {
+    if (isBuiltinAgentId(id)) {
+      return BUILTIN_FACTORIES[id](this.cwd)
+    }
+    const def = (await this.externalDefs()).get(id)
+    if (!def) {
+      log().warn('unknown agent id; falling back to claude', { id })
+      return BUILTIN_FACTORIES.claude(this.cwd)
+    }
+    try {
+      return await this.buildExternal(def)
+    } catch (err) {
+      log().error('external agent failed to load; falling back to claude', {
+        id: def.id,
+        module: def.module,
+        message: errMessage(err),
+      })
+      return BUILTIN_FACTORIES.claude(this.cwd)
+    }
   }
 
   /** Builtin + configured-external descriptors for GUI/route enumeration. */
@@ -188,6 +206,7 @@ export class AdapterRegistry {
   }
 
   async dispose(): Promise<void> {
+    this.pending.clear()
     for (const a of this.byId.values()) {
       await a.dispose().catch(() => {})
     }

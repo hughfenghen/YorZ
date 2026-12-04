@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events'
+import { spawn } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -15,11 +16,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 const fakeProc = new EventEmitter() as EventEmitter & {
   stdout: EventEmitter
   stderr: EventEmitter
-  kill: () => void
+  exitCode?: number | null
+  signalCode?: NodeJS.Signals | null
+  kill: (signal?: NodeJS.Signals | number) => void
 }
 fakeProc.stdout = new EventEmitter()
 fakeProc.stderr = new EventEmitter()
-fakeProc.kill = vi.fn()
+fakeProc.kill = vi.fn((signal?: NodeJS.Signals | number) => {
+  // 被杀掉的子进程真的会退出：close() 等的就是这个事件。
+  fakeProc.exitCode = typeof signal === 'number' ? signal : 143
+  fakeProc.emit('exit', fakeProc.exitCode, null)
+})
 
 vi.mock('node:child_process', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:child_process')>()
@@ -107,6 +114,8 @@ describe('OpenCodeV2Adapter', () => {
     fakeProc.stdout.removeAllListeners()
     fakeProc.stderr.removeAllListeners()
     fakeProc.removeAllListeners()
+    fakeProc.exitCode = null
+    fakeProc.signalCode = null
     // 启动器等 stdout 上的 `server listening on <url>`。
     setTimeout(() => {
       fakeProc.stdout.emit('data', Buffer.from(`server listening on ${BASE}\n`))
@@ -143,6 +152,31 @@ describe('OpenCodeV2Adapter', () => {
       location: { directory: '/repo' },
     })
     await adapter.dispose()
+  })
+
+  it('boots only one server when concurrent requests race on the same adapter', async () => {
+    // 回归：`ensure()` 曾在探测 CLI 的 await 之前没有给 `this.booting` 赋值，
+    // 并发请求各自开一个服务端，而 dispose 只关得掉最后一个 —— 其余的变成
+    // 没人管的孤儿进程（停服后仍残留 opencode）。
+    const cliDir = makeCliDir('opencode')
+    process.env.OPENCODE_V2_CLI = cliDir.file
+    try {
+      installFetch(
+        {
+          '/api/session': { data: { id: 'ses_1' } },
+          '/api/model': { data: [{ id: 'm1', providerID: 'p', name: 'M1' }] },
+        },
+        makeEventStream(),
+      )
+      const adapter = new OpenCodeV2Adapter('/repo')
+      await Promise.all([adapter.createSession(), adapter.createSession(), adapter.listModels()])
+      expect(vi.mocked(spawn)).toHaveBeenCalledTimes(1)
+      await adapter.dispose()
+      expect(fakeProc.kill).toHaveBeenCalled()
+    } finally {
+      delete process.env.OPENCODE_V2_CLI
+      rmSync(cliDir.dir, { recursive: true, force: true })
+    }
   })
 
   it('posts a FLAT prompt body, streams text deltas, and ends only on execution', async () => {

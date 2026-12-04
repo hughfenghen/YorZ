@@ -92,6 +92,21 @@ describe('AdapterRegistry', () => {
     expect(ext.descriptor).toMatchObject({ id: 'abs', source: 'external' })
   })
 
+  it('resolves one adapter instance per id under concurrent get()', async () => {
+    const { cwd, globalConfigPath } = await globalWith(
+      [{ id: 'ext', name: 'Ext Agent', module: './agents/ext.mjs' }],
+      { 'agents/ext.mjs': VALID_MODULE },
+    )
+    const reg = new AdapterRegistry(cwd, globalConfigPath)
+    // 外部 agent 的创建要 await（读全局配置 + 动态 import），没有单飞保护时
+    // 并发解析会造出多个适配器实例；每个实例都会拉起自己的服务端进程
+    // （opencode v2 是每适配器一个），多出来的没人回收。
+    const [a, b, c] = await Promise.all([reg.get('ext'), reg.get('ext'), reg.get('ext')])
+    expect(a).toBe(b)
+    expect(b).toBe(c)
+    await reg.dispose()
+  })
+
   it('falls back to claude for an unknown id', async () => {
     const reg = new AdapterRegistry(await mkdtemp(join(tmpdir(), 'yorz-reg-')))
     const unknown = await reg.get('does-not-exist')

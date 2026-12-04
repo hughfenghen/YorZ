@@ -78,6 +78,13 @@ interface CachedInstance {
 export class ProjectRegistry {
   private readonly globalConfigPath?: string
   private readonly cache = new Map<string, CachedInstance>()
+  /**
+   * 正在物化中的项目：id -> 实例 promise。
+   *
+   * 物化是异步的（要读配置、建 watcher），期间缓存里还没有这个 id；没有这张表
+   * 的话并发请求会各自物化一份，缓存只留最后一个，其余的永远不会被 close()。
+   */
+  private readonly pending = new Map<string, Promise<ProjectInstance | null>>()
   /** 任一项目的会话 running 状态翻转时触发；由 server 接到 projects 列表变更总线。 */
   private sessionActivityListener?: () => void
 
@@ -131,17 +138,36 @@ export class ProjectRegistry {
     return config.projects.find((p) => p.id === id) ?? null
   }
 
-  /** Lazily construct (and cache) the in-memory instance for a given project. */
+  /**
+   * Lazily construct (and cache) the in-memory instance for a given project.
+   *
+   * 同 id 的并发请求必须共用**同一次**物化。物化要读配置、建 watcher、起
+   * SessionManager（各自带一套 Agent 适配器），而缓存只在物化**结束后**才写入；
+   * 并发请求各自物化就会造出多个项目实例，缓存只留最后一个，其余的既不会被
+   * close()，它们拉起的 opencode 服务端也就成了停服后残留的进程。
+   */
   async getOrCreate(id: string): Promise<ProjectInstance | null> {
     const cached = this.cache.get(id)
     if (cached) {
       await cached.startPromise
       return cached.instance
     }
+    const inFlight = this.pending.get(id)
+    if (inFlight) return inFlight
+    const promise = this.materializeProject(id)
+    this.pending.set(id, promise)
+    try {
+      return await promise
+    } finally {
+      if (this.pending.get(id) === promise) this.pending.delete(id)
+    }
+  }
+
+  /** 物化一个项目（读配置 → 建实例 → 写入缓存）。 */
+  private async materializeProject(id: string): Promise<ProjectInstance | null> {
     const entry = await this.findEntry(id)
     if (!entry) return null
-    const instance = await this.materialize({ id: entry.id, path: entry.path })
-    return instance
+    return this.materialize({ id: entry.id, path: entry.path })
   }
 
   async add(absPath: string): Promise<{ entry: GlobalProjectEntry; created: boolean }> {
