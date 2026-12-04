@@ -17,6 +17,7 @@ import {
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from './ui/dialog.jsx'
 import { Input } from './ui/input.jsx'
 import { AgentSettings } from './AgentSettings.jsx'
+import { AgentRuntimeNotice } from './AgentRuntimeNotice.jsx'
 import { t } from '../i18n/index.js'
 
 interface Props {
@@ -287,6 +288,9 @@ export const ProjectConfigDialog: Component<Props> = (props) => {
                 onChange={updateReasoningEffort}
               />
             </fieldset>
+
+            {/* 项目显式选了 opencode v2 而本机没有运行时时，给一条可操作的引导。 */}
+            <AgentRuntimeNotice agentId={kind()} active={props.open} />
 
             <label class="flex flex-col gap-1 font-medium">
               <span>{t('projectConfig.specsDir')}</span>

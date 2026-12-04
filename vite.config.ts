@@ -30,7 +30,7 @@ export default defineConfig({
         '@anthropic-ai/claude-agent-sdk',
         '@openai/codex-sdk',
         '@opencode-ai/sdk',
-        // opencode v2 的 CLI 是可选依赖（体积 200MB+），只能运行时解析，
+        // opencode v2 的 CLI 只在运行时解析（仓库里是 devDependency，体积 200MB+），
         // 绝不能进 bundle。
         '@opencode/cli',
         '@earendil-works/pi-coding-agent',

@@ -1,3 +1,4 @@
+import { homedir } from 'node:os'
 import pkg from '../../package.json' with { type: 'json' }
 import { getLogger } from './logger.js'
 import { spawnWithoutWindow } from './process.js'
@@ -45,6 +46,21 @@ export interface UpdateRunContext {
   onOutput: (text: string) => void
   /** 外部取消信号：用户点「取消」或服务退出时被 abort。 */
   signal: AbortSignal
+  /**
+   * 本次更新的安装命令（由通知中心统一解析后下发）。
+   *
+   * 通知元数据里的 `updateCommand` 与真正 spawn 的命令必须来自同一份解析结果，
+   * 否则用户照着界面上的命令手动执行会与自动更新行为不一致。
+   */
+  command?: UpdateCommandPlan
+}
+
+/** 一次更新所用的安装命令计划。 */
+export interface UpdateCommandPlan {
+  cmd: 'npm' | 'pnpm' | 'bun' | 'yarn'
+  args: string[]
+  /** 完整命令文本，供界面展示与错误提示复用。 */
+  text: string
 }
 
 export interface SystemNotificationCenterOptions {
@@ -57,6 +73,10 @@ export interface SystemNotificationCenterOptions {
   fetchLatestVersion?: () => Promise<string | null>
   /** 读取当前 PATH 上 yorz 的实际版本，用于安装后的结果校验。 */
   readInstalledVersion?: () => Promise<string | null>
+  /** 覆盖包管理器判定（测试用；生产按环境自动识别）。 */
+  packageManager?: GlobalInstallCommand['cmd']
+  /** 拼装安装命令（测试可注入；生产用默认解析）。 */
+  planCommand?: (version: string) => UpdateCommandPlan
 }
 
 type Listener = () => void
@@ -92,6 +112,8 @@ interface RunningUpdate {
   controller: AbortController
   log: string[]
   done: Promise<void>
+  /** 本次更新实际使用的安装命令计划（供错误提示复用同一份命令）。 */
+  plan?: UpdateCommandPlan
 }
 
 export class SystemNotificationCenter {
@@ -156,14 +178,29 @@ export class SystemNotificationCenter {
     const target = item.metadata?.latestVersion?.trim() || LATEST_SPEC
     const controller = new AbortController()
     const state: RunningUpdate = { id, controller, log: [], done: Promise.resolve() }
+    // 先占位再 await：并发守卫必须在这条 await 之前生效，
+    // 否则两次并发的 update() 会各自拉起一个包管理器进程。
     this.running = state
+    const plan = this.planCommand(target)
+    state.plan = plan
     this.setAction(id, 'updating', {
       updateStartedAt: String(Date.now()),
-      updateCommand: describeInstallCommand(target),
+      updateCommand: plan.text,
       updateLog: '',
     })
     state.done = this.runUpdate(state, target)
     return this.requireVersionNotification(id)
+  }
+
+  /** 本次更新使用的包管理器。 */
+  private packageManager(): GlobalInstallCommand['cmd'] {
+    return this.opts.packageManager ?? detectInstallManager()
+  }
+
+  /** 拼装本次更新的安装命令（通知展示与真正 spawn 用同一份）。 */
+  private planCommand(version: string): UpdateCommandPlan {
+    if (this.opts.planCommand) return this.opts.planCommand(version)
+    return planInstallCommand(version, { manager: this.opts.packageManager })
   }
 
   private async runUpdate(state: RunningUpdate, target: string): Promise<void> {
@@ -172,6 +209,7 @@ export class SystemNotificationCenter {
       await (this.opts.runUpdate ?? defaultRunUpdate)(target, {
         signal: state.controller.signal,
         onOutput: (text) => this.appendUpdateLog(state, text),
+        command: state.plan,
       })
       await this.verifyInstalledVersion(target)
       this.setAction(id, 'restart-ready')
@@ -344,6 +382,11 @@ export interface GlobalInstallCommand {
   args: string[]
 }
 
+export interface GlobalInstallCommandOptions {
+  /** 强制指定包管理器（跳过环境探测；测试用）。 */
+  manager?: GlobalInstallCommand['cmd']
+}
+
 export interface RestartCommand {
   cmd: string
   args: string[]
@@ -365,11 +408,28 @@ export function resolveGlobalInstallCommand(
   env: PackageManagerEnv = process.env,
   argv: string[] = process.argv,
   version: string = LATEST_SPEC,
+  opts: GlobalInstallCommandOptions = {},
 ): GlobalInstallCommand {
-  const envManager = detectPackageManager([env.npm_config_user_agent, env.npm_execpath])
-  const manager = envManager ?? detectPackageManager([env.NODE_PATH, ...argv]) ?? 'npm'
-  const spec = `@yorz/cli@${sanitizeVersionSpec(version)}`
+  return resolveGlobalPackageInstall(env, argv, `@yorz/cli@${sanitizeVersionSpec(version)}`, opts)
+}
 
+/**
+ * 拼出「全局安装某个包」的完整命令。
+ *
+ * 包管理器判定与 YorZ 自更新走同一套逻辑，用户把命令复制到终端就能装上，
+ * 不会因为「界面里给的是 pnpm、终端里跑的是 npm」而装错地方。
+ */
+export function resolveGlobalPackageInstall(
+  env: PackageManagerEnv = process.env,
+  argv: string[] = process.argv,
+  spec: string,
+  opts: GlobalInstallCommandOptions = {},
+): GlobalInstallCommand {
+  const manager = opts.manager ?? detectInstallManager(env, argv)
+
+  // 刻意**不**往命令里塞 `--config.store-dir`：实测 `pnpm add -g` 始终用全局 store，
+  // 与 cwd 无关（cwd 下放一个 `store-dir=` 的 .npmrc 也不会被全局安装采纳），
+  // 写死反而会覆盖用户自己在 `~/.npmrc` 里配的 store。
   switch (manager) {
     case 'pnpm':
       return { cmd: 'pnpm', args: ['add', '-g', spec] }
@@ -379,6 +439,33 @@ export function resolveGlobalInstallCommand(
       return { cmd: 'yarn', args: ['global', 'add', spec] }
     default:
       return { cmd: 'npm', args: ['install', '-g', spec] }
+  }
+}
+
+/** 判断本次更新会用哪个包管理器（与 `resolveGlobalInstallCommand` 同一套判定）。 */
+export function detectInstallManager(
+  env: PackageManagerEnv = process.env,
+  argv: string[] = process.argv,
+): GlobalInstallCommand['cmd'] {
+  const envManager = detectPackageManager([env.npm_config_user_agent, env.npm_execpath])
+  return envManager ?? detectPackageManager([env.NODE_PATH, ...argv]) ?? 'npm'
+}
+
+/**
+ * 解析本次更新要执行的安装命令，并把结果固化成一份「计划」。
+ *
+ * 通知里展示的命令与真正 spawn 的命令都来自这一份计划，
+ * 用户照着界面手动执行时行为与自动更新一致。
+ */
+export function planInstallCommand(
+  version: string,
+  opts: GlobalInstallCommandOptions = {},
+): UpdateCommandPlan {
+  const install = resolveGlobalInstallCommand(process.env, process.argv, version, opts)
+  return {
+    cmd: install.cmd,
+    args: install.args,
+    text: [install.cmd, ...install.args].join(' '),
   }
 }
 
@@ -422,9 +509,14 @@ async function fetchLatestVersion(): Promise<string | null> {
 }
 
 function defaultRunUpdate(version: string, ctx: UpdateRunContext): Promise<void> {
-  const install = resolveGlobalInstallCommand(process.env, process.argv, version)
-  log().info('running global install', { cmd: install.cmd, args: install.args })
-  return installGlobalPackage(install.cmd, install.args, {
+  const plan = ctx.command ?? planInstallCommand(version)
+  log().info('running global install', { cmd: plan.cmd, args: plan.args, cwd: homedir() })
+  return installGlobalPackage(plan.cmd, plan.args, {
+    // cwd 固定到 `$HOME`。注意这**不是**为了让 pnpm 选对 store——
+    // 实测 `pnpm add -g` 始终用全局 store，与 cwd 无关（cwd 下放 `store-dir=` 的
+    // .npmrc 也不会被全局安装采纳）。它要的是确定性：服务启动目录若被删掉或改名，
+    // spawn 到那个已消失的 cwd 会直接 ENOENT，更新就再也跑不起来。
+    cwd: homedir(),
     timeoutMs: readTimeoutFromEnv('YORZ_UPDATE_TIMEOUT_MS', DEFAULT_UPDATE_TIMEOUT_MS),
     idleTimeoutMs: readTimeoutFromEnv('YORZ_UPDATE_IDLE_TIMEOUT_MS', DEFAULT_IDLE_TIMEOUT_MS),
     signal: ctx.signal,
@@ -501,6 +593,8 @@ export interface RunProcessOptions {
   signal?: AbortSignal
   /** 追加到子进程的环境变量。 */
   env?: NodeJS.ProcessEnv
+  /** 子进程工作目录；不传则继承当前进程。 */
+  cwd?: string
 }
 
 /**
@@ -516,12 +610,13 @@ export function runProcess(
   args: string[],
   options: RunProcessOptions = {},
 ): Promise<ProcessOutcome> {
-  const { shell = false, timeoutMs = 0, idleTimeoutMs = 0, onOutput, signal, env } = options
+  const { shell = false, timeoutMs = 0, idleTimeoutMs = 0, onOutput, signal, env, cwd } = options
   return new Promise((resolve, reject) => {
     const child = spawnWithoutWindow(cmd, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       ...(shell ? { shell: true } : {}),
       ...(env ? { env: { ...process.env, ...env } } : {}),
+      ...(cwd ? { cwd } : {}),
     })
     let stdout = ''
     let stderr = ''
@@ -710,8 +805,7 @@ export function formatDuration(ms: number): string {
 
 /** 拼出「装指定版本」的完整命令，供界面展示与错误提示复用。 */
 export function describeInstallCommand(version: string): string {
-  const install = resolveGlobalInstallCommand(process.env, process.argv, version)
-  return [install.cmd, ...install.args].join(' ')
+  return planInstallCommand(version).text
 }
 
 /**

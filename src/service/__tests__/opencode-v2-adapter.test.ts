@@ -26,8 +26,14 @@ vi.mock('node:child_process', async (importOriginal) => {
   return { ...actual, spawn: vi.fn(() => fakeProc) }
 })
 
-const { OpenCodeV2Adapter, parseQualifiedModel, resolveOpenCodeV2Cli, platformPackageNames } =
-  await import('../agent-sdk/opencode-v2-adapter.js')
+const {
+  OpenCodeV2Adapter,
+  opencodeV2CliNotFoundMessage,
+  parseQualifiedModel,
+  platformPackageNames,
+  resolveOpenCodeV2Cli,
+  resolveOpenCodeV2CliWithSource,
+} = await import('../agent-sdk/opencode-v2-adapter.js')
 
 const BASE = 'http://127.0.0.1:9999'
 
@@ -496,6 +502,40 @@ describe('OpenCodeV2Adapter', () => {
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  it('reports which candidate level the resolved CLI came from', async () => {
+    const { dir, file } = makeCliDir('opencode2')
+    try {
+      const probe = vi.fn(async (candidate: string) =>
+        candidate === file ? ('v2' as const) : ('broken' as const),
+      )
+      const resolved = await resolveOpenCodeV2CliWithSource({ PATH: dir }, 'linux', probe)
+      expect(resolved?.file).toBe(file)
+      // 来源分级要能告诉用户「你这份 opencode v2 是从哪来的」。
+      expect(resolved?.source).toBe('path')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('marks an explicitly configured CLI as coming from the environment', async () => {
+    const probe = vi.fn(async () => 'v2' as const)
+    const resolved = await resolveOpenCodeV2CliWithSource(
+      { OPENCODE_V2_CLI: process.execPath },
+      'linux',
+      probe,
+    )
+    expect(resolved?.source).toBe('env')
+  })
+
+  it('tells the user how to install the runtime that is no longer bundled', () => {
+    const message = opencodeV2CliNotFoundMessage(false)
+    // 运行时不再随包安装，报错必须给出可执行的补救命令。
+    expect(message).toContain('@opencode/cli@~2.4.2')
+    expect(message).toContain('OPENCODE_V2_CLI')
+    // 检测到打包的 CLI 但不可执行时，额外给出 postinstall 的排查提示。
+    expect(opencodeV2CliNotFoundMessage(true)).toContain('approve-builds')
   })
 
   it('lists the platform packages that carry the real binary', () => {

@@ -28,6 +28,7 @@ import {
   RadioGroupLabel,
 } from './ui/radio-group.jsx'
 import { AgentSettings } from './AgentSettings.jsx'
+import { AgentRuntimeNotice } from './AgentRuntimeNotice.jsx'
 import {
   DEFAULT_SHORTCUTS,
   SHORTCUT_ACTIONS,
@@ -373,6 +374,10 @@ export const GlobalConfigDialog: Component<Props> = (props) => {
                 onChange={updateReasoningEffort}
               />
             </fieldset>
+
+            {/* opencode v2 运行时不再随包安装：选了它却没有运行时时，
+                在这里给一条可操作的引导，而不是等到发消息才报错。 */}
+            <AgentRuntimeNotice agentId={agentDefault()} active={props.open} />
 
             <fieldset class="m-0 flex flex-col gap-3 border-0 p-0">
               <legend class="font-medium">{t('globalConfig.sessionEnd')}</legend>

@@ -56,6 +56,18 @@ export const zhCN = {
     disconnectedTitle: '服务已断开',
     disconnectedMessage: '与 YorZ 服务的连接已中断，正在执行的任务可能已停止。请在终端重新执行',
   },
+  agentRuntime: {
+    missingTitle: '未检测到 opencode v2 运行时',
+    missingMessage:
+      'opencode v2 运行时不再随 YorZ 一起安装（平台二进制约 263 MB）。可点「一键安装」，或在终端执行：{{command}}',
+    installFailedTitle: 'opencode v2 运行时安装失败',
+    installFailedMessage: '安装失败：{{error}}',
+    install: '一键安装',
+    installing: '安装中…',
+    copyCommand: '复制命令',
+    commandCopied: '命令已复制到剪贴板',
+    commandCopyFailed: '复制命令失败',
+  },
   welcome: {
     title: '欢迎使用 YorZ',
     description:

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   SystemNotificationCenter,
@@ -12,12 +12,14 @@ import {
   formatDuration,
   installGlobalPackage,
   isReleaseAgeBlocked,
+  planInstallCommand,
   readTimeoutFromEnv,
   releaseAgeGuidance,
   resolveGlobalInstallCommand,
   resolveRestartCommand,
   resolveVersionCommand,
   runProcess,
+  type UpdateCommandPlan,
 } from '../system-notifications.js'
 import { createApp } from '../server.js'
 import { ProjectRegistry } from '../project-registry.js'
@@ -250,6 +252,43 @@ describe('system notifications', () => {
     expect(item.metadata?.updateStartedAt).toMatch(/^\d+$/)
     expect(item.metadata?.updateCommand).toContain('@yorz/cli@0.14.4')
     expect(item.metadata?.updateLog).toContain('Progress: resolved 400')
+  })
+
+  it('never overrides the pnpm store configured by the user', async () => {
+    let planned: UpdateCommandPlan | undefined
+    const center = new SystemNotificationCenter({
+      packageManager: 'pnpm',
+      runUpdate: async (_version, ctx) => {
+        planned = ctx.command
+      },
+      readInstalledVersion: async () => '0.14.4',
+    })
+    center.upsertVersionUpdate({ current: '0.14.2', latest: '0.14.4' })
+
+    await center.update('version-update')
+    await center.waitForUpdate()
+
+    const item = center.list()[0]!
+    // 实测 `pnpm add -g` 始终用全局 store，与 cwd 无关
+    // （cwd 下放 `store-dir=` 的 .npmrc 也不会被全局安装采纳），
+    // 所以不需要、也不应该往命令里塞 --config.store-dir：那会覆盖用户自己配的 store。
+    expect(item.metadata?.updateCommand).toBe('pnpm add -g @yorz/cli@0.14.4')
+    expect(item.metadata?.updateCommand).not.toContain('store-dir')
+    expect(item.metadata?.updateStoreDir).toBeUndefined()
+    // 通知里展示的命令与真正 spawn 的命令必须是同一份。
+    expect(planned?.text).toBe(item.metadata?.updateCommand)
+  })
+
+  it('runs the install child process in the home directory', async () => {
+    const outcome = await runProcess(
+      process.execPath,
+      ['-e', 'process.stdout.write(process.cwd())'],
+      { cwd: homedir() },
+    )
+    expect(outcome.code).toBe(0)
+    // cwd 固定到 $HOME 是为了确定性：服务启动目录被删掉时，
+    // spawn 到已消失的 cwd 会直接 ENOENT，更新就再也跑不起来。
+    expect(outcome.stdout.trim()).toBe(homedir())
   })
 
   it('cancels a running update and reports it as cancelled', async () => {

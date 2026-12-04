@@ -25,11 +25,15 @@ import { getLogger } from './logger.js'
 import type { SystemNotificationCenter } from './system-notifications.js'
 import { buildSpecDispatch } from './slash-command.js'
 import { configureAgentModelCatalogCache } from './agent-sdk/model-catalog-cache.js'
+import { OpencodeV2RuntimeManager } from './agent-sdk/opencode-v2-runtime.js'
+import { createAgentRuntimeRoutes } from './routes/agent-runtime.js'
 
 export interface CreateAppOptions {
   registry: ProjectRegistry
   guiRoot?: string
   systemNotifications?: SystemNotificationCenter
+  /** opencode v2 运行时的状态与按需安装入口；未提供时按需创建。 */
+  agentRuntime?: OpencodeV2RuntimeManager
   /** 配对鉴权令牌 store；未提供时按全局配置目录惰性创建。 */
   authStore?: AuthStore
   /** 关闭 /api 配对鉴权中间件（仅供聚焦非鉴权行为的集成测试）。生产不应设置。 */
@@ -141,6 +145,8 @@ export function createApp(opts: CreateAppOptions): Hono {
   if (opts.systemNotifications) {
     api.route('/', createSystemNotificationsRoutes(opts.systemNotifications))
   }
+  // opencode v2 运行时不再随包安装：缺运行时时 GUI 要能查状态、能一键装。
+  api.route('/', createAgentRuntimeRoutes(opts.agentRuntime ?? new OpencodeV2RuntimeManager()))
   api.route(
     '/',
     createGlobalConfigRoutes(opts.registry.configPath(), undefined, () =>

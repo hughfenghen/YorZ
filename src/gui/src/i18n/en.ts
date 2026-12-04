@@ -58,6 +58,18 @@ export const en = {
     disconnectedMessage:
       'The connection to the YorZ service was lost; running tasks may have stopped. Restart it in your terminal with',
   },
+  agentRuntime: {
+    missingTitle: 'opencode v2 runtime not found',
+    missingMessage:
+      'The opencode v2 runtime is no longer bundled with YorZ (the platform binary is ~263 MB). Click "Install" or run this in your terminal: {{command}}',
+    installFailedTitle: 'Failed to install the opencode v2 runtime',
+    installFailedMessage: 'Install failed: {{error}}',
+    install: 'Install',
+    installing: 'Installing…',
+    copyCommand: 'Copy command',
+    commandCopied: 'Command copied to the clipboard',
+    commandCopyFailed: 'Failed to copy the command',
+  },
   welcome: {
     title: 'Welcome to YorZ',
     description:

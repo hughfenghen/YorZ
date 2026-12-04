@@ -9,6 +9,7 @@ import { stopAllCommandManagers, stopAllCommandManagersSync } from './command-ma
 import { HEARTBEAT_INTERVAL_MS } from './routes/events.js'
 import { getLogger } from './logger.js'
 import { SystemNotificationCenter } from './system-notifications.js'
+import { OpencodeV2RuntimeManager } from './agent-sdk/opencode-v2-runtime.js'
 import { initTelemetryStore } from './telemetry/index.js'
 import pkg from '../../package.json' with { type: 'json' }
 import { resolveBrowserOpenInvocation, spawnWithoutWindow } from './process.js'
@@ -128,10 +129,12 @@ export async function start(opts: ServeOptions = {}): Promise<ServeHandle> {
   const systemNotifications = new SystemNotificationCenter()
   systemNotifications.startVersionChecks()
   const authStore = createAuthStore(registry.configPath())
+  const agentRuntime = new OpencodeV2RuntimeManager()
   const app = createApp({
     registry,
     guiRoot: opts.guiRoot,
     systemNotifications,
+    agentRuntime,
     authStore,
     disableAuth: opts.disableAuth,
     shutdown:
@@ -182,6 +185,8 @@ export async function start(opts: ServeOptions = {}): Promise<ServeHandle> {
       // 终止未完成的安装子进程：否则它会继续占着包管理器的 store 锁，
       // 变成一个在本服务退出后仍在后台下载的孤儿进程。
       systemNotifications.dispose()
+      // 同样终止「按需安装 opencode v2」的子进程。
+      agentRuntime.dispose()
       // Commands are tied to this service's lifetime: stop them before the
       // registry (and its manager references) go away.
       await stopAllCommandManagers()

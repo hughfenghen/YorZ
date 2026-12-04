@@ -315,6 +315,33 @@ export interface SystemNotification {
   metadata?: Record<string, string>
 }
 
+/** opencode v2 运行时的来源分级（与服务端一致）。 */
+export type OpencodeV2RuntimeSource =
+  | 'env'
+  | 'packaged'
+  | 'packaged-platform'
+  | 'desktop'
+  | 'path'
+  | 'none'
+
+/** opencode v2 运行时的状态（服务端探测 + 按需安装进度）。 */
+export interface OpencodeV2RuntimeStatus {
+  /** 是否找到可用的 opencode v2 可执行文件。 */
+  available: boolean
+  /** 命中的是哪一级候选；一个都没找到时为 `none`。 */
+  source: OpencodeV2RuntimeSource
+  /** 命中的可执行文件路径。 */
+  cli?: string
+  /** 按需安装命令：可整行复制到终端。 */
+  installCommand: string
+  /** 正在安装时为 true。 */
+  installing: boolean
+  /** 最近的安装输出。 */
+  log: string
+  /** 最近的失败原因。 */
+  error?: string
+}
+
 export type AgentContextKind = 'recommended_plugins' | 'agents_instructions' | 'environment_context'
 
 export interface SessionInfo {
@@ -646,6 +673,9 @@ export const api = {
     request<SystemNotification>(`/api/system-notifications/${encodeURIComponent(id)}/restart`, {
       method: 'POST',
     }),
+  getOpencodeV2Runtime: () => request<OpencodeV2RuntimeStatus>('/api/agent-runtime/opencode-v2'),
+  installOpencodeV2Runtime: () =>
+    request<{ started: boolean }>('/api/agent-runtime/opencode-v2/install', { method: 'POST' }),
   removeProject: (id: string) =>
     request<{ ok: boolean }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   removeProjectWithFiles: (id: string) =>

@@ -9,6 +9,7 @@ import { spawnWithoutWindow } from '../process.js'
 import { getLogger } from '../logger.js'
 import { normalizeUsage } from '../telemetry/index.js'
 import { probeOpencodeGeneration, type OpencodeGeneration } from './opencode-binary.js'
+import { opencodeV2InstallCommand } from './opencode-v2-install.js'
 import type {
   AgentDescriptor,
   AgentEvent,
@@ -25,7 +26,31 @@ import type {
 } from './types.js'
 
 /**
- * OpenCode **V2** 适配器。
+ * 「找不到 CLI」的报错文案。
+ *
+ * opencode v2 的运行时不再随 YorZ 一起安装（平台二进制 263 MB 起），
+ * 所以这条报错必须说清「去哪儿装」——只说「未找到」等于把用户丢在半路。
+ *
+ * @param hasPackagedCli 是否检测到 `@opencode/cli`（但 launcher 不可执行）。
+ */
+export function opencodeV2CliNotFoundMessage(hasPackagedCli: boolean): string {
+  const parts = [
+    '未找到可用的 opencode v2 可执行文件。opencode v2 运行时不再随 YorZ 一起安装，' +
+      '请安装 OpenCode 桌面版，或设置环境变量 OPENCODE_V2_CLI 指向 v2 的 opencode 可执行文件，' +
+      `或在终端执行：${opencodeV2InstallCommand()}`,
+  ]
+  if (hasPackagedCli) {
+    parts.push(
+      '（已检测到 `@opencode/cli`，但它的 `bin/opencode.exe` 无法执行——通常是包管理器' +
+        '跳过了该包的 postinstall 脚本；可执行 `pnpm approve-builds` 后重装，' +
+        '或让 OPENCODE_V2_CLI 指向系统里的 opencode v2。）',
+    )
+  }
+  return parts.join('')
+}
+
+/**
+ * opencode v2 适配器。
  *
  * ## 为什么没有用 `@opencode-ai/sdk/v2`
  *
@@ -176,8 +201,12 @@ function findDesktopCli(): string | undefined {
 }
 
 /**
- * 作为可选依赖安装的 `@opencode/cli`。它把二进制统一放在 `bin/opencode.exe`
- * （各平台同名），平台差异由 `@opencode/cli-<platform>` 可选依赖承担。
+ * `@opencode/cli` 的 launcher。
+ *
+ * 它**不再随 YorZ 发布**（2026-12 起从 `optionalDependencies` 移到了 `devDependencies`）：
+ * 只有仓库自身的开发环境里才有它。用户机器上要么是全局装的 `@opencode/cli`、
+ * 要么是桌面版、要么是 PATH 上任意一个 v2 —— 所以这里只是候选链里的一级，
+ * 解析不到不构成错误。
  */
 function findPackagedCli(): string | undefined {
   try {
@@ -200,7 +229,7 @@ function findPackagedCli(): string | undefined {
  * `npm install-scripts approve`），launcher 于是退化成一个 229 字节、没有
  * shebang 的占位脚本，`execve` 直接 ENOEXEC。
  *
- * 所以这里把平台包也当作候选：谁装 @yorz/cli 都不需要手动 build。
+ * 所以这里把平台包也当作候选：谁自己装了 `@opencode/cli` 都不需要手动 build。
  */
 function findPackagedPlatformBinaries(): string[] {
   const out: string[] = []
@@ -261,7 +290,24 @@ export function platformPackageNames(
 }
 
 /**
- * 依次尝试：显式环境变量 → 可选依赖（launcher / 平台包）→ 桌面版内置 →
+ * opencode v2 可执行文件的来源分级（候选链的顺序）。
+ *
+ * - `env`：`OPENCODE_V2_CLI` 显式指定；
+ * - `packaged`：随包安装的 `@opencode/cli` launcher；
+ * - `packaged-platform`：平台包里的真二进制；
+ * - `desktop`：OpenCode 桌面版内置的 CLI；
+ * - `path`：PATH 上的 `opencode2` / `opencode`。
+ */
+export type OpencodeV2CliSource = 'env' | 'packaged' | 'packaged-platform' | 'desktop' | 'path'
+
+/** 命中的候选及其来源。 */
+export interface ResolvedOpencodeV2Cli {
+  file: string
+  source: OpencodeV2CliSource
+}
+
+/**
+ * 依次尝试：显式环境变量 → 仓库/全局装上的 `@opencode/cli`（launcher / 平台包）→ 桌面版内置 →
  * PATH 上的 `opencode2` / `opencode`。
  *
  * `opencode2` 是 npm 包为 v2 准备的 bin 别名，与 v1 的 `opencode` 区分开，
@@ -277,21 +323,23 @@ export function platformPackageNames(
  *
  * 显式指定（环境变量）的不探测，用户既然点了名就照用。
  */
-export async function resolveOpenCodeV2Cli(
+export async function resolveOpenCodeV2CliWithSource(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   probe: (file: string) => Promise<OpencodeGeneration> = probeOpencodeGeneration,
-): Promise<string | undefined> {
+): Promise<ResolvedOpencodeV2Cli | undefined> {
   const explicit = env.OPENCODE_V2_CLI?.trim()
-  if (explicit && existsSync(explicit)) return explicit
-  const candidates: string[] = []
-  const add = (file: string | undefined) => {
-    if (file && !candidates.includes(file)) candidates.push(file)
+  if (explicit && existsSync(explicit)) return { file: explicit, source: 'env' }
+  const candidates: ResolvedOpencodeV2Cli[] = []
+  const add = (file: string | undefined, source: OpencodeV2CliSource) => {
+    if (file && !candidates.some((candidate) => candidate.file === file)) {
+      candidates.push({ file, source })
+    }
   }
-  add(findPackagedCli())
+  add(findPackagedCli(), 'packaged')
   // 平台包里的真二进制（launcher 的 postinstall 没跑时的唯一可靠来源）。
-  for (const bin of findPackagedPlatformBinaries()) add(bin)
-  add(findDesktopCli())
+  for (const bin of findPackagedPlatformBinaries()) add(bin, 'packaged-platform')
+  add(findDesktopCli(), 'desktop')
   // PATH 兜底：先找 v2 专属别名，再退回同名 `opencode`（两代共用这个名字）。
   const names = platform === 'win32' ? ['opencode2.exe', 'opencode.exe'] : ['opencode2', 'opencode']
   const dirs = (env.PATH ?? '').split(platform === 'win32' ? ';' : ':')
@@ -299,13 +347,13 @@ export async function resolveOpenCodeV2Cli(
     for (const dir of dirs) {
       if (!dir) continue
       const file = join(dir, name)
-      if (existsSync(file)) add(file)
+      if (existsSync(file)) add(file, 'path')
     }
   }
   if (candidates.length === 0) return undefined
-  let fallback: string | undefined
+  let fallback: ResolvedOpencodeV2Cli | undefined
   for (const candidate of candidates) {
-    const generation = await probe(candidate)
+    const generation = await probe(candidate.file)
     if (generation === 'v2') return candidate
     // 跑不起来的候选（占位脚本、无执行权限）直接跳过，别让它污染兜底。
     if (generation === 'broken') continue
@@ -314,6 +362,16 @@ export async function resolveOpenCodeV2Cli(
   // 一个都验不过：仍然返回第一个能跑起来的候选，让调用方的报错信息包含真实原因；
   // 全部不可执行时返回 undefined，由上层给出「未找到 v2 CLI」的可操作提示。
   return fallback
+}
+
+/** 只关心「用哪个可执行文件」时用这个薄封装。 */
+export async function resolveOpenCodeV2Cli(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  probe: (file: string) => Promise<OpencodeGeneration> = probeOpencodeGeneration,
+): Promise<string | undefined> {
+  const resolved = await resolveOpenCodeV2CliWithSource(env, platform, probe)
+  return resolved?.file
 }
 
 // ---------------------------------------------------------------------------
@@ -1173,23 +1231,13 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   }
 
   /**
-   * 「找不到 CLI」的报错。`@opencode/cli` 存在但 launcher 不可执行是最高频的
-   * 情况（pnpm 10+ 默认跳过依赖的 postinstall，只留下一个无 shebang 的占位脚本），
-   * 这时要直接把补救办法写清楚，而不是只报一句「未找到」。
+   * 「找不到 CLI」的报错。
+   *
+   * opencode v2 的运行时不再随 YorZ 一起安装（平台二进制 263 MB 起），
+   * 所以这条报错必须说清「去哪儿装」——只说「未找到」等于把用户丢在半路。
    */
   private cliNotFoundMessage(): string {
-    const parts = [
-      '未找到可用的 opencode v2 可执行文件。请安装可选依赖 `@opencode/cli`，' +
-        '或安装 OpenCode 桌面版，或设置环境变量 OPENCODE_V2_CLI 指向 v2 的 opencode 可执行文件。',
-    ]
-    if (findPackagedCli()) {
-      parts.push(
-        '（已检测到 `@opencode/cli`，但它的 `bin/opencode.exe` 无法执行——通常是包管理器' +
-          '跳过了该包的 postinstall 脚本；可执行 `pnpm approve-builds` 后重装，' +
-          '或让 OPENCODE_V2_CLI 指向系统里的 opencode v2。）',
-      )
-    }
-    return parts.join('')
+    return opencodeV2CliNotFoundMessage(Boolean(findPackagedCli()))
   }
 
   /** 全局事件流；整条流由所有 session 共享。 */
