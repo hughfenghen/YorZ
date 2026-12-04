@@ -12,3 +12,5 @@ test-results
 tmp/
 src/skill/yorz-spec/__tests__/reports/*.html
 .yorz/tmp
+# 项目本机配置（agent 选择、specsDir、自定义命令等）：不入库，各机器自行配置
+/.yorz/config.json
