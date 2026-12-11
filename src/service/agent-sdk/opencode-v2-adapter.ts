@@ -1228,6 +1228,11 @@ export interface OpenCodeV2AdapterOptions {
   /** 上面那次等待的轮询间隔（毫秒）。 */
   modelCatalogRetryMs?: number
   /**
+   * 目录连续保持不变多久才算加载完成（毫秒）。服务端 provider 分批加载：第一次
+   * 非空时往往只有部分 provider（如只有 `opencode`），几秒后才出现 `opencode-go`。
+   */
+  modelCatalogSettleMs?: number
+  /**
    * turn 期间扫描「待答请求」的间隔（毫秒）。事件流是易失的，扫描是兜底。
    * 生产用默认值；测试用短间隔。
    */
@@ -1248,10 +1253,16 @@ export interface OpenCodeV2AdapterOptions {
  * 约 2~4 秒后同一实例再查才返回完整列表（provider 目录异步加载）。全局模型
  * 目录接口每次都新建 registry 并在结束时 dispose，服务端永远是冷的，所以必须
  * 在这里补一次轮询，否则目录永远是空。
+ *
+ * 目录是**分批**加载的：实测先出现 89 项（只有 `opencode` provider），约 1.6 秒后
+ * 才变成 46 项并包含 `opencode-go`。因此不能拿到第一个非空结果就返回，必须等
+ * 列表稳定下来。上限放宽到 15 秒，给慢机器留余量。
  */
-const MODEL_CATALOG_WARMUP_MS = 8_000
+const MODEL_CATALOG_WARMUP_MS = 15_000
 /** 冷启动轮询 `/api/model` 的间隔（毫秒）。 */
 const MODEL_CATALOG_RETRY_MS = 250
+/** 目录连续不变这么久才视为加载完成（毫秒）。须大于实测的 provider 分批间隔。 */
+const MODEL_CATALOG_SETTLE_MS = 3_000
 /** turn 期间扫描待答请求的间隔（毫秒）。 */
 const PENDING_SWEEP_INTERVAL_MS = 15_000
 /** 结算待答请求连续失败多少次后强制中断本轮。 */
@@ -1559,26 +1570,38 @@ export class OpenCodeV2Adapter implements AgentSdkAdapter {
   }
 
   /**
-   * 读 `/api/model`，冷启动时轮询到目录变非空为止。
+   * 读 `/api/model`，冷启动时轮询到目录稳定为止。
+   *
+   * 「稳定」= 非空且连续 `settleMs` 内没有变化；每次变化都会重新计时，因此分批
+   * 加载时会一直等到最后一批到齐。到达预热上限仍未稳定则返回最后一次的结果。
    *
    * 已经预热过的服务端不会等待：此时空数组就是真的没有可用模型（用户没配
    * provider），立刻返回，避免每次刷新都白等一轮。
    */
   private async fetchModelList(http: V2Http): Promise<V2ModelInfo[]> {
-    const warmupMs = this.catalogWarm
-      ? 0
-      : (this.options.modelCatalogWarmupMs ?? MODEL_CATALOG_WARMUP_MS)
+    const warm = this.catalogWarm
+    const warmupMs = warm ? 0 : (this.options.modelCatalogWarmupMs ?? MODEL_CATALOG_WARMUP_MS)
+    const settleMs = warm ? 0 : (this.options.modelCatalogSettleMs ?? MODEL_CATALOG_SETTLE_MS)
     const retryMs = this.options.modelCatalogRetryMs ?? MODEL_CATALOG_RETRY_MS
-    const deadline = Date.now() + warmupMs
+    const started = Date.now()
+    const deadline = started + warmupMs
+    let snapshot = ''
+    let stableSince = started
     for (;;) {
       const res = await http.json<{ data?: V2ModelInfo[] }>('/api/model')
       const data = res.data ?? []
-      if (data.length > 0) {
+      const key = data.map((m) => `${m.providerID}/${m.id}`).join('\n')
+      const now = Date.now()
+      if (key !== snapshot) {
+        snapshot = key
+        stableSince = now
+      }
+      if (data.length > 0 && now - stableSince >= settleMs) {
         this.catalogWarm = true
         return data
       }
-      if (Date.now() >= deadline) return data
-      await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs, deadline - Date.now())))
+      if (now >= deadline) return data
+      await new Promise((resolve) => setTimeout(resolve, Math.min(retryMs, deadline - now)))
     }
   }
 

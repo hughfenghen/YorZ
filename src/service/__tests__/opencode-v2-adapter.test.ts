@@ -610,10 +610,42 @@ describe('OpenCodeV2Adapter', () => {
       cli: '/fake/opencode',
       modelCatalogWarmupMs: 2_000,
       modelCatalogRetryMs: 5,
+      modelCatalogSettleMs: 10,
     })
     const catalog = await adapter.listModels()
-    expect(calls).toBe(2)
+    // 目录要先稳定（连续一段时间不变）才返回，所以至少轮询过两次。
+    expect(calls).toBeGreaterThanOrEqual(2)
     expect(catalog.models.map((m) => m.id)).toEqual(['p/m1'])
+    await adapter.dispose()
+  })
+
+  it('waits for providers that finish loading after the first non-empty catalog', async () => {
+    // 实测：先只有 `opencode` provider，约 1.6 秒后才出现 `opencode-go`。
+    // 这里缩小时间：0~50ms 空、50~120ms 只有 free、120ms 起补齐；稳定窗口 300ms 大于分批间隔。
+    const started = Date.now()
+    vi.stubGlobal('fetch', async () => {
+      const elapsed = Date.now() - started
+      const data =
+        elapsed < 50
+          ? []
+          : elapsed < 120
+            ? [{ id: 'free-1', providerID: 'opencode', name: 'Free' }]
+            : [
+                { id: 'free-1', providerID: 'opencode', name: 'Free' },
+                { id: 'claude', providerID: 'opencode-go', name: 'Claude' },
+              ]
+      return new Response(JSON.stringify({ data }), {
+        headers: { 'content-type': 'application/json' },
+      })
+    })
+    const adapter = new OpenCodeV2Adapter('/repo', {
+      cli: '/fake/opencode',
+      modelCatalogWarmupMs: 5_000,
+      modelCatalogRetryMs: 5,
+      modelCatalogSettleMs: 300,
+    })
+    const catalog = await adapter.listModels()
+    expect(catalog.models.map((m) => m.id)).toEqual(['opencode/free-1', 'opencode-go/claude'])
     await adapter.dispose()
   })
 
